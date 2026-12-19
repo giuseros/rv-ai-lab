@@ -24,6 +24,7 @@
 `define RES_ALU  2'd0   // the ALU output
 `define RES_MEM  2'd1   // load data, after sub-word extract + sign extend
 `define RES_PC4  2'd2   // PC+4, the return address (jal, jalr)
+`define RES_CSR  2'd3   // the CSR's old value (csrrw, csrrs, ...: csr.v)
 
 // ---- mem_size: width of a load or store ----
 `define SZ_B     2'd0   // byte

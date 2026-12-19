@@ -29,12 +29,20 @@
 // is not written, so the same instruction stays in place and keeps presenting
 // the same request on the bus, which is exactly what the handshake requires.
 //
-// tb/soc_tb.v reaches into the register file, so it must stay named u_rf.
+// CSRs (csr.v, instance u_csr): csrrw/csrrs/csrrc(i) read a CSR into rd and
+// write it back changed, in the same cycle. An instruction is ILLEGAL if the
+// control unit does not know it, or csr.v rejects the CSR access; then it has
+// no effect at all (no register write, no store, no CSR write) and is not
+// counted as retired.
+//
+// tb/soc_tb.v reaches into the register file, so it must stay named u_rf; the
+// retire log taps u_csr.
 
 `timescale 1ns/1ps
 `include "rv32i_defs.vh"
 `include "alu_ops.vh"
 `include "ctrl_defs.vh"
+`include "csr_defs.vh"
 
 
 module cpu (
@@ -82,6 +90,8 @@ module cpu (
     wire [31:0] rd1, rd2, wd, load_data;
     wire [2:0] fmt;
     wire reg_write, jalr, branch, load_unsigned, mem_read, mem_write, illegal, zero, alu_b_src, jump, we;
+    wire csr, csr_illegal;
+    wire [31:0] csr_rdata;
     wire taken, lt, ltu, eq;
 
 
@@ -109,6 +119,7 @@ module cpu (
         .branch        (branch        ),
         .jump          (jump          ),
         .jalr          (jalr          ),
+        .csr           (csr           ),
         .illegal       (illegal       )
     );
 
@@ -141,7 +152,33 @@ module cpu (
 
    assign a = (alu_a_src == `A_RS1) ? rd1 : (alu_a_src == `A_PC) ? PC : 32'd0;
    assign b = (alu_b_src == `B_RS2) ? rd2 : imm; 
-   assign wd = (result_src == `RES_ALU) ? y : (result_src == `RES_MEM) ? load_data : PC + 32'd4;    
+   assign wd = (result_src == `RES_ALU) ? y :
+               (result_src == `RES_MEM) ? load_data :
+               (result_src == `RES_PC4) ? PC + 32'd4 :
+                                          csr_rdata;        // `RES_CSR
+
+   // An instruction nobody can execute: unknown to the control unit, or a CSR
+   // access csr.v refuses. It changes nothing.
+   wire bad = illegal || csr_illegal;
+
+   // It completes this cycle: counted by minstret.
+   wire retire = !rst && !stall && !bad;
+
+   // The CSR source: register rs1 for csrrw/csrrs/csrrc, or for the immediate
+   // forms (funct3[2] = 1) the rs1 FIELD itself, a 5-bit number zero-extended.
+   // src_x0: the field is 0 (x0, or an immediate of 0): set/clear then only read.
+   csr u_csr(
+       .clk     (clk),
+       .rst     (rst),
+       .en      (csr),
+       .addr    (instr[31:20]),
+       .op      (funct3[1:0]),
+       .src     (funct3[2] ? {27'd0, rs1} : rd1),
+       .src_x0  (rs1 == 5'd0),
+       .retire  (retire),
+       .rdata   (csr_rdata),
+       .illegal (csr_illegal)
+   );
 
    // comparator logic
    assign ltu = (rd1 < rd2);
@@ -165,7 +202,7 @@ module cpu (
    assign d_wstrb = (mem_write && !rst) ? ((mem_size == `SZ_B) ? (4'b0001 << y[1:0]) : (mem_size == `SZ_H) ? (4'b0011 << y[1:0]) : 4'b1111) : 4'b0000;
    assign d_addr  = y;
    // no register write while stalled: a load's data is not there yet
-   assign we = reg_write && !illegal && !rst && !stall;
+   assign we = reg_write && !bad && !rst && !stall;
    // Store data: replicate the byte/half into every lane, so whichever lane
    // d_wstrb selects already holds the right data (sb to 0x...1 writes lane 1,
    // which must contain rd2[7:0], not rd2[15:8]).

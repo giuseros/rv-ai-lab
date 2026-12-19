@@ -50,7 +50,9 @@ module run_tb;
         .pc(dut.u_cpu.i_addr), .instr(dut.u_cpu.i_data),
         .we(dut.u_cpu.u_rf.we), .rd(dut.u_cpu.u_rf.rd), .wd(dut.u_cpu.u_rf.wd),
         .daddr(dut.u_cpu.d_addr), .dwdata(dut.u_cpu.d_wdata), .wstrb(dut.u_cpu.d_wstrb),
-        .valid(dut.u_cpu.d_valid), .ready(dut.u_cpu.d_ready));
+        .valid(dut.u_cpu.d_valid), .ready(dut.u_cpu.d_ready),
+        .csr_we(dut.u_cpu.u_csr.we && !dut.u_cpu.u_csr.illegal && !rst),
+        .csr_addr(dut.u_cpu.u_csr.addr), .csr_wdata(dut.u_cpu.u_csr.wdata));
 
     initial clk = 0;
     always #5 clk = ~clk;

@@ -76,6 +76,30 @@
     chk(C.u_cpu.u_rf.regs[1], 32'h00000008, {T, "jump x1  link address from jal"}); \
     chk(C.u_cpu.u_rf.regs[6], 32'h00000031, {T, "jump x6  odd jalr target"});
 
+// p_csr: instret values are exact on every memory; for cycle the program
+// leaves only 0/1 answers (x9, x10). x8 (a number of cycles) is not checked.
+`define CHECK_CSR(C, T) \
+    chk(C.u_cpu.i_data, 32'h0000006F, {T, "csr reached its final loop"}); \
+    chk(C.u_cpu.u_rf.regs[1],  32'd0,         {T, "csr x1  instret at the first instruction"}); \
+    chk(C.u_cpu.u_rf.regs[3],  32'd2,         {T, "csr x3  instret at the third"}); \
+    chk(C.u_cpu.u_rf.regs[5],  32'd6,         {T, "csr x5  instret after 3 loads"}); \
+    chk(C.u_cpu.u_rf.regs[7],  32'd4,         {T, "csr x7  loads count once, stalls never"}); \
+    chk(C.u_cpu.u_rf.regs[9],  32'd0,         {T, "csr x9  cycles >= instructions"}); \
+    chk(C.u_cpu.u_rf.regs[10], 32'd1,         {T, "csr x10 cycles < 100 for 6 instructions"}); \
+    chk(C.u_cpu.u_rf.regs[12], 32'h00000000,  {T, "csr x12 csrrw returns the old value"}); \
+    chk(C.u_cpu.u_rf.regs[14], 32'hF0F0F0F0,  {T, "csr x14 csrrw wrote; csrrs returns it"}); \
+    chk(C.u_cpu.u_rf.regs[15], 32'hFFF0F0FF,  {T, "csr x15 csrrs set bits"}); \
+    chk(C.u_cpu.u_rf.regs[16], 32'hFFF0F0EE,  {T, "csr x16 csrrci cleared bits"}); \
+    chk(C.u_cpu.u_rf.regs[18], 32'h00F0F000,  {T, "csr x18 csrrsi set, csrrc x0 cleared"}); \
+    chk(C.u_cpu.u_rf.regs[19], 32'h00000015,  {T, "csr x19 csrrwi, read via instreth"}); \
+    chk(C.u_cpu.u_rf.regs[21], 32'd1,         {T, "csr x21 mcycle carried into mcycleh"}); \
+    chk(C.u_cpu.u_rf.regs[22], 32'd1,         {T, "csr x22 cycleh = mcycleh"}); \
+    chk(C.u_cpu.u_rf.regs[25], 32'hFFFFFFFF,  {T, "csr x25 minstret write beat the count"}); \
+    chk(C.u_cpu.u_rf.regs[26], 32'h00000078,  {T, "csr x26 minstret carried into minstreth"}); \
+    chk(C.u_cpu.u_rf.regs[28], 32'd4,         {T, "csr x28 instret after the wrap"}); \
+    chk(C.u_cpu.u_rf.regs[27], 32'h5A5A5A5A,  {T, "csr x27 illegal accesses wrote nothing"}); \
+    chk(C.u_cpu.u_rf.regs[31], 32'd1,         {T, "csr x31 illegal instructions not counted"});
+
 // 0x1000_0000 and 0x1000_0004 alias RAM words 0 and 1 (partial decode), so a
 // bus that leaked console stores into the RAM would overwrite the program there.
 `define CHECK_HELLO(C, S, T) \
@@ -112,6 +136,18 @@
 `define CHECK_RX(C, S, Y, T) \
     `CHECK_C(C, S, T, "c_rx") \
     chk(Y.typed, 32'd5, {T, "c_rx typist typed all 5 items"});
+
+// ---- retire log for one SoC: `TRACE(log name, instance name, soc instance) ----
+// It taps the CPU's ports, the register file's write port and the CSR write
+// (a CSR instruction that is legal and changes the CSR), by hierarchical name.
+`define TRACE(N, T, C) \
+    retire_log #(.NAME(N)) T (.clk(clk), .rst(rst), \
+        .pc(C.u_cpu.i_addr), .instr(C.u_cpu.i_data), \
+        .we(C.u_cpu.u_rf.we), .rd(C.u_cpu.u_rf.rd), .wd(C.u_cpu.u_rf.wd), \
+        .daddr(C.u_cpu.d_addr), .dwdata(C.u_cpu.d_wdata), .wstrb(C.u_cpu.d_wstrb), \
+        .valid(C.u_cpu.d_valid), .ready(C.u_cpu.d_ready), \
+        .csr_we(C.u_cpu.u_csr.we && !C.u_cpu.u_csr.illegal && !rst), \
+        .csr_addr(C.u_cpu.u_csr.addr), .csr_wdata(C.u_cpu.u_csr.wdata));
 
 // rx_typist -- the user at the other end of c_rx's serial line (tb/c_rx.c has
 // the script). It watches what the program prints, and at each prompt (a '>'
@@ -369,11 +405,80 @@ module soc_tb;
     rx_typist #(.BAUD(SERIAL_BAUD)) y_sr_rx (.clk(clk), .rst(rst),
         .char_valid(sr_rx_cv), .char_data(sr_rx_ch), .line(sr_rx_line));
 
+    // p_csr: the counters, at every latency and on the clocked RAM
+    soc #(.WORDS(WORDS), .HEXFILE("build/p_csr.hex"), .RAM_LATENCY(0)) c_csr (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(), .char_data(), .exit_valid(), .exit_code());
+    soc #(.WORDS(WORDS), .HEXFILE("build/p_csr.hex"), .RAM_LATENCY(1)) l1_csr (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(), .char_data(), .exit_valid(), .exit_code());
+    soc #(.WORDS(WORDS), .HEXFILE("build/p_csr.hex"), .RAM_LATENCY(3)) l3_csr (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(), .char_data(), .exit_valid(), .exit_code());
+    soc #(.WORDS(WORDS), .HEXFILE("build/p_csr.hex"), .SYNC_RAM(1)) sr_csr (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(), .char_data(), .exit_valid(), .exit_code());
+
+    // c_counters: the soc.h counter helpers, from C (64-bit reads across a carry)
+    wire        c_ct_cv, c_ct_ev;
+    wire [7:0]  c_ct_ch;
+    wire [31:0] c_ct_code;
+    wire        c_ct_tx;
+    soc #(.WORDS(4096), .HEXFILE("build/c_counters.hex"), .RAM_LATENCY(0), .IO_LATENCY(0),
+          .RAM_FILL(32'hDEAD_BEEF)) c_ct (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(c_ct_cv), .char_data(c_ct_ch),
+        .exit_valid(c_ct_ev), .exit_code(c_ct_code), .serial_tx(c_ct_tx));
+    uart_monitor #(.BAUD(SERIAL_BAUD)) m_c_ct (.line(c_ct_tx));
+    console_sink #(.ECHO(0)) s_c_ct (.clk(clk), .rst(rst),
+        .char_valid(c_ct_cv), .char_data(c_ct_ch),
+        .exit_valid(c_ct_ev), .exit_code(c_ct_code));
+    wire        l1_ct_cv, l1_ct_ev;
+    wire [7:0]  l1_ct_ch;
+    wire [31:0] l1_ct_code;
+    wire        l1_ct_tx;
+    soc #(.WORDS(4096), .HEXFILE("build/c_counters.hex"), .RAM_LATENCY(1), .IO_LATENCY(1),
+          .RAM_FILL(32'hDEAD_BEEF)) l1_ct (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(l1_ct_cv), .char_data(l1_ct_ch),
+        .exit_valid(l1_ct_ev), .exit_code(l1_ct_code), .serial_tx(l1_ct_tx));
+    uart_monitor #(.BAUD(SERIAL_BAUD)) m_l1_ct (.line(l1_ct_tx));
+    console_sink #(.ECHO(0)) s_l1_ct (.clk(clk), .rst(rst),
+        .char_valid(l1_ct_cv), .char_data(l1_ct_ch),
+        .exit_valid(l1_ct_ev), .exit_code(l1_ct_code));
+    wire        l3_ct_cv, l3_ct_ev;
+    wire [7:0]  l3_ct_ch;
+    wire [31:0] l3_ct_code;
+    wire        l3_ct_tx;
+    soc #(.WORDS(4096), .HEXFILE("build/c_counters.hex"), .RAM_LATENCY(3), .IO_LATENCY(3),
+          .RAM_FILL(32'hDEAD_BEEF)) l3_ct (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(l3_ct_cv), .char_data(l3_ct_ch),
+        .exit_valid(l3_ct_ev), .exit_code(l3_ct_code), .serial_tx(l3_ct_tx));
+    uart_monitor #(.BAUD(SERIAL_BAUD)) m_l3_ct (.line(l3_ct_tx));
+    console_sink #(.ECHO(0)) s_l3_ct (.clk(clk), .rst(rst),
+        .char_valid(l3_ct_cv), .char_data(l3_ct_ch),
+        .exit_valid(l3_ct_ev), .exit_code(l3_ct_code));
+    wire        sr_ct_cv, sr_ct_ev;
+    wire [7:0]  sr_ct_ch;
+    wire [31:0] sr_ct_code;
+    wire        sr_ct_tx;
+    soc #(.WORDS(4096), .HEXFILE("build/c_counters.hex"), .SYNC_RAM(1),
+          .RAM_FILL(32'hDEAD_BEEF)) sr_ct (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(sr_ct_cv), .char_data(sr_ct_ch),
+        .exit_valid(sr_ct_ev), .exit_code(sr_ct_code), .serial_tx(sr_ct_tx));
+    uart_monitor #(.BAUD(SERIAL_BAUD)) m_sr_ct (.line(sr_ct_tx));
+    console_sink #(.ECHO(0)) s_sr_ct (.clk(clk), .rst(rst),
+        .char_valid(sr_ct_cv), .char_data(sr_ct_ch),
+        .exit_valid(sr_ct_ev), .exit_code(sr_ct_code));
+
     // ---- bytes each serial line had delivered when its program exited ----
     integer c_hello_rx_at_exit = -1, l1_hello_rx_at_exit = -1, l3_hello_rx_at_exit = -1;
     integer c_cb_rx_at_exit    = -1, l1_cb_rx_at_exit    = -1, l3_cb_rx_at_exit    = -1;
     integer sr_hello_rx_at_exit = -1, sr_cb_rx_at_exit = -1;
     integer c_rx_rx_at_exit = -1, l1_rx_rx_at_exit = -1, l3_rx_rx_at_exit = -1, sr_rx_rx_at_exit = -1;
+    integer c_ct_rx_at_exit = -1, l1_ct_rx_at_exit = -1, l3_ct_rx_at_exit = -1, sr_ct_rx_at_exit = -1;
     always @(posedge clk) begin
         if (c_hello_ev)  c_hello_rx_at_exit  = m_c_hello.count;
         if (l1_hello_ev) l1_hello_rx_at_exit = m_l1_hello.count;
@@ -387,6 +492,10 @@ module soc_tb;
         if (l1_rx_ev)    l1_rx_rx_at_exit    = m_l1_rx.count;
         if (l3_rx_ev)    l3_rx_rx_at_exit    = m_l3_rx.count;
         if (sr_rx_ev)    sr_rx_rx_at_exit    = m_sr_rx.count;
+        if (c_ct_ev)    c_ct_rx_at_exit    = m_c_ct.count;
+        if (l1_ct_ev)   l1_ct_rx_at_exit   = m_l1_ct.count;
+        if (l3_ct_ev)   l3_ct_rx_at_exit   = m_l3_ct.count;
+        if (sr_ct_ev)   sr_ct_rx_at_exit   = m_sr_ct.count;
     end
 
     // ---- waveform probes for the c_mem walkthrough (tb/soc.gtkw) ----
@@ -410,151 +519,48 @@ module soc_tb;
     // ---- retire log: `make trace PROG=p_mem [LAT=1|3]` ----
     // Off unless +trace=<name> is given; then only that SoC is logged.
     // Names are the program, plus @<latency> for the slow-RAM SoCs.
-    retire_log #(.NAME("p_arith")) t_c_arith (.clk(clk), .rst(rst),
-        .pc(c_arith.u_cpu.i_addr), .instr(c_arith.u_cpu.i_data),
-        .we(c_arith.u_cpu.u_rf.we), .rd(c_arith.u_cpu.u_rf.rd), .wd(c_arith.u_cpu.u_rf.wd),
-        .daddr(c_arith.u_cpu.d_addr), .dwdata(c_arith.u_cpu.d_wdata), .wstrb(c_arith.u_cpu.d_wstrb),
-        .valid(c_arith.u_cpu.d_valid), .ready(c_arith.u_cpu.d_ready));
-    retire_log #(.NAME("p_mem")) t_c_mem (.clk(clk), .rst(rst),
-        .pc(c_mem.u_cpu.i_addr), .instr(c_mem.u_cpu.i_data),
-        .we(c_mem.u_cpu.u_rf.we), .rd(c_mem.u_cpu.u_rf.rd), .wd(c_mem.u_cpu.u_rf.wd),
-        .daddr(c_mem.u_cpu.d_addr), .dwdata(c_mem.u_cpu.d_wdata), .wstrb(c_mem.u_cpu.d_wstrb),
-        .valid(c_mem.u_cpu.d_valid), .ready(c_mem.u_cpu.d_ready));
-    retire_log #(.NAME("p_branch")) t_c_branch (.clk(clk), .rst(rst),
-        .pc(c_branch.u_cpu.i_addr), .instr(c_branch.u_cpu.i_data),
-        .we(c_branch.u_cpu.u_rf.we), .rd(c_branch.u_cpu.u_rf.rd), .wd(c_branch.u_cpu.u_rf.wd),
-        .daddr(c_branch.u_cpu.d_addr), .dwdata(c_branch.u_cpu.d_wdata), .wstrb(c_branch.u_cpu.d_wstrb),
-        .valid(c_branch.u_cpu.d_valid), .ready(c_branch.u_cpu.d_ready));
-    retire_log #(.NAME("p_jump")) t_c_jump (.clk(clk), .rst(rst),
-        .pc(c_jump.u_cpu.i_addr), .instr(c_jump.u_cpu.i_data),
-        .we(c_jump.u_cpu.u_rf.we), .rd(c_jump.u_cpu.u_rf.rd), .wd(c_jump.u_cpu.u_rf.wd),
-        .daddr(c_jump.u_cpu.d_addr), .dwdata(c_jump.u_cpu.d_wdata), .wstrb(c_jump.u_cpu.d_wstrb),
-        .valid(c_jump.u_cpu.d_valid), .ready(c_jump.u_cpu.d_ready));
-    retire_log #(.NAME("p_arith@1")) t_l1_arith (.clk(clk), .rst(rst),
-        .pc(l1_arith.u_cpu.i_addr), .instr(l1_arith.u_cpu.i_data),
-        .we(l1_arith.u_cpu.u_rf.we), .rd(l1_arith.u_cpu.u_rf.rd), .wd(l1_arith.u_cpu.u_rf.wd),
-        .daddr(l1_arith.u_cpu.d_addr), .dwdata(l1_arith.u_cpu.d_wdata), .wstrb(l1_arith.u_cpu.d_wstrb),
-        .valid(l1_arith.u_cpu.d_valid), .ready(l1_arith.u_cpu.d_ready));
-    retire_log #(.NAME("p_mem@1")) t_l1_mem (.clk(clk), .rst(rst),
-        .pc(l1_mem.u_cpu.i_addr), .instr(l1_mem.u_cpu.i_data),
-        .we(l1_mem.u_cpu.u_rf.we), .rd(l1_mem.u_cpu.u_rf.rd), .wd(l1_mem.u_cpu.u_rf.wd),
-        .daddr(l1_mem.u_cpu.d_addr), .dwdata(l1_mem.u_cpu.d_wdata), .wstrb(l1_mem.u_cpu.d_wstrb),
-        .valid(l1_mem.u_cpu.d_valid), .ready(l1_mem.u_cpu.d_ready));
-    retire_log #(.NAME("p_branch@1")) t_l1_branch (.clk(clk), .rst(rst),
-        .pc(l1_branch.u_cpu.i_addr), .instr(l1_branch.u_cpu.i_data),
-        .we(l1_branch.u_cpu.u_rf.we), .rd(l1_branch.u_cpu.u_rf.rd), .wd(l1_branch.u_cpu.u_rf.wd),
-        .daddr(l1_branch.u_cpu.d_addr), .dwdata(l1_branch.u_cpu.d_wdata), .wstrb(l1_branch.u_cpu.d_wstrb),
-        .valid(l1_branch.u_cpu.d_valid), .ready(l1_branch.u_cpu.d_ready));
-    retire_log #(.NAME("p_jump@1")) t_l1_jump (.clk(clk), .rst(rst),
-        .pc(l1_jump.u_cpu.i_addr), .instr(l1_jump.u_cpu.i_data),
-        .we(l1_jump.u_cpu.u_rf.we), .rd(l1_jump.u_cpu.u_rf.rd), .wd(l1_jump.u_cpu.u_rf.wd),
-        .daddr(l1_jump.u_cpu.d_addr), .dwdata(l1_jump.u_cpu.d_wdata), .wstrb(l1_jump.u_cpu.d_wstrb),
-        .valid(l1_jump.u_cpu.d_valid), .ready(l1_jump.u_cpu.d_ready));
-    retire_log #(.NAME("p_arith@3")) t_l3_arith (.clk(clk), .rst(rst),
-        .pc(l3_arith.u_cpu.i_addr), .instr(l3_arith.u_cpu.i_data),
-        .we(l3_arith.u_cpu.u_rf.we), .rd(l3_arith.u_cpu.u_rf.rd), .wd(l3_arith.u_cpu.u_rf.wd),
-        .daddr(l3_arith.u_cpu.d_addr), .dwdata(l3_arith.u_cpu.d_wdata), .wstrb(l3_arith.u_cpu.d_wstrb),
-        .valid(l3_arith.u_cpu.d_valid), .ready(l3_arith.u_cpu.d_ready));
-    retire_log #(.NAME("p_mem@3")) t_l3_mem (.clk(clk), .rst(rst),
-        .pc(l3_mem.u_cpu.i_addr), .instr(l3_mem.u_cpu.i_data),
-        .we(l3_mem.u_cpu.u_rf.we), .rd(l3_mem.u_cpu.u_rf.rd), .wd(l3_mem.u_cpu.u_rf.wd),
-        .daddr(l3_mem.u_cpu.d_addr), .dwdata(l3_mem.u_cpu.d_wdata), .wstrb(l3_mem.u_cpu.d_wstrb),
-        .valid(l3_mem.u_cpu.d_valid), .ready(l3_mem.u_cpu.d_ready));
-    retire_log #(.NAME("p_branch@3")) t_l3_branch (.clk(clk), .rst(rst),
-        .pc(l3_branch.u_cpu.i_addr), .instr(l3_branch.u_cpu.i_data),
-        .we(l3_branch.u_cpu.u_rf.we), .rd(l3_branch.u_cpu.u_rf.rd), .wd(l3_branch.u_cpu.u_rf.wd),
-        .daddr(l3_branch.u_cpu.d_addr), .dwdata(l3_branch.u_cpu.d_wdata), .wstrb(l3_branch.u_cpu.d_wstrb),
-        .valid(l3_branch.u_cpu.d_valid), .ready(l3_branch.u_cpu.d_ready));
-    retire_log #(.NAME("p_jump@3")) t_l3_jump (.clk(clk), .rst(rst),
-        .pc(l3_jump.u_cpu.i_addr), .instr(l3_jump.u_cpu.i_data),
-        .we(l3_jump.u_cpu.u_rf.we), .rd(l3_jump.u_cpu.u_rf.rd), .wd(l3_jump.u_cpu.u_rf.wd),
-        .daddr(l3_jump.u_cpu.d_addr), .dwdata(l3_jump.u_cpu.d_wdata), .wstrb(l3_jump.u_cpu.d_wstrb),
-        .valid(l3_jump.u_cpu.d_valid), .ready(l3_jump.u_cpu.d_ready));
+    `TRACE("p_arith", t_c_arith, c_arith)
+    `TRACE("p_mem", t_c_mem, c_mem)
+    `TRACE("p_branch", t_c_branch, c_branch)
+    `TRACE("p_jump", t_c_jump, c_jump)
+    `TRACE("p_arith@1", t_l1_arith, l1_arith)
+    `TRACE("p_mem@1", t_l1_mem, l1_mem)
+    `TRACE("p_branch@1", t_l1_branch, l1_branch)
+    `TRACE("p_jump@1", t_l1_jump, l1_jump)
+    `TRACE("p_arith@3", t_l3_arith, l3_arith)
+    `TRACE("p_mem@3", t_l3_mem, l3_mem)
+    `TRACE("p_branch@3", t_l3_branch, l3_branch)
+    `TRACE("p_jump@3", t_l3_jump, l3_jump)
 
-    retire_log #(.NAME("p_hello")) t_c_hello (.clk(clk), .rst(rst),
-        .pc(c_hello.u_cpu.i_addr), .instr(c_hello.u_cpu.i_data),
-        .we(c_hello.u_cpu.u_rf.we), .rd(c_hello.u_cpu.u_rf.rd), .wd(c_hello.u_cpu.u_rf.wd),
-        .daddr(c_hello.u_cpu.d_addr), .dwdata(c_hello.u_cpu.d_wdata), .wstrb(c_hello.u_cpu.d_wstrb),
-        .valid(c_hello.u_cpu.d_valid), .ready(c_hello.u_cpu.d_ready));
-    retire_log #(.NAME("p_hello@1")) t_l1_hello (.clk(clk), .rst(rst),
-        .pc(l1_hello.u_cpu.i_addr), .instr(l1_hello.u_cpu.i_data),
-        .we(l1_hello.u_cpu.u_rf.we), .rd(l1_hello.u_cpu.u_rf.rd), .wd(l1_hello.u_cpu.u_rf.wd),
-        .daddr(l1_hello.u_cpu.d_addr), .dwdata(l1_hello.u_cpu.d_wdata), .wstrb(l1_hello.u_cpu.d_wstrb),
-        .valid(l1_hello.u_cpu.d_valid), .ready(l1_hello.u_cpu.d_ready));
-    retire_log #(.NAME("p_hello@3")) t_l3_hello (.clk(clk), .rst(rst),
-        .pc(l3_hello.u_cpu.i_addr), .instr(l3_hello.u_cpu.i_data),
-        .we(l3_hello.u_cpu.u_rf.we), .rd(l3_hello.u_cpu.u_rf.rd), .wd(l3_hello.u_cpu.u_rf.wd),
-        .daddr(l3_hello.u_cpu.d_addr), .dwdata(l3_hello.u_cpu.d_wdata), .wstrb(l3_hello.u_cpu.d_wstrb),
-        .valid(l3_hello.u_cpu.d_valid), .ready(l3_hello.u_cpu.d_ready));
+    `TRACE("p_hello", t_c_hello, c_hello)
+    `TRACE("p_hello@1", t_l1_hello, l1_hello)
+    `TRACE("p_hello@3", t_l3_hello, l3_hello)
 
-    retire_log #(.NAME("c_basics")) t_c_cb (.clk(clk), .rst(rst),
-        .pc(c_cb.u_cpu.i_addr), .instr(c_cb.u_cpu.i_data),
-        .we(c_cb.u_cpu.u_rf.we), .rd(c_cb.u_cpu.u_rf.rd), .wd(c_cb.u_cpu.u_rf.wd),
-        .daddr(c_cb.u_cpu.d_addr), .dwdata(c_cb.u_cpu.d_wdata), .wstrb(c_cb.u_cpu.d_wstrb),
-        .valid(c_cb.u_cpu.d_valid), .ready(c_cb.u_cpu.d_ready));
-    retire_log #(.NAME("c_basics@1")) t_l1_cb (.clk(clk), .rst(rst),
-        .pc(l1_cb.u_cpu.i_addr), .instr(l1_cb.u_cpu.i_data),
-        .we(l1_cb.u_cpu.u_rf.we), .rd(l1_cb.u_cpu.u_rf.rd), .wd(l1_cb.u_cpu.u_rf.wd),
-        .daddr(l1_cb.u_cpu.d_addr), .dwdata(l1_cb.u_cpu.d_wdata), .wstrb(l1_cb.u_cpu.d_wstrb),
-        .valid(l1_cb.u_cpu.d_valid), .ready(l1_cb.u_cpu.d_ready));
-    retire_log #(.NAME("c_basics@3")) t_l3_cb (.clk(clk), .rst(rst),
-        .pc(l3_cb.u_cpu.i_addr), .instr(l3_cb.u_cpu.i_data),
-        .we(l3_cb.u_cpu.u_rf.we), .rd(l3_cb.u_cpu.u_rf.rd), .wd(l3_cb.u_cpu.u_rf.wd),
-        .daddr(l3_cb.u_cpu.d_addr), .dwdata(l3_cb.u_cpu.d_wdata), .wstrb(l3_cb.u_cpu.d_wstrb),
-        .valid(l3_cb.u_cpu.d_valid), .ready(l3_cb.u_cpu.d_ready));
+    `TRACE("c_basics", t_c_cb, c_cb)
+    `TRACE("c_basics@1", t_l1_cb, l1_cb)
+    `TRACE("c_basics@3", t_l3_cb, l3_cb)
 
-    retire_log #(.NAME("c_rx")) t_c_rx (.clk(clk), .rst(rst),
-        .pc(c_rx.u_cpu.i_addr), .instr(c_rx.u_cpu.i_data),
-        .we(c_rx.u_cpu.u_rf.we), .rd(c_rx.u_cpu.u_rf.rd), .wd(c_rx.u_cpu.u_rf.wd),
-        .daddr(c_rx.u_cpu.d_addr), .dwdata(c_rx.u_cpu.d_wdata), .wstrb(c_rx.u_cpu.d_wstrb),
-        .valid(c_rx.u_cpu.d_valid), .ready(c_rx.u_cpu.d_ready));
-    retire_log #(.NAME("c_rx@1")) t_l1_rx (.clk(clk), .rst(rst),
-        .pc(l1_rx.u_cpu.i_addr), .instr(l1_rx.u_cpu.i_data),
-        .we(l1_rx.u_cpu.u_rf.we), .rd(l1_rx.u_cpu.u_rf.rd), .wd(l1_rx.u_cpu.u_rf.wd),
-        .daddr(l1_rx.u_cpu.d_addr), .dwdata(l1_rx.u_cpu.d_wdata), .wstrb(l1_rx.u_cpu.d_wstrb),
-        .valid(l1_rx.u_cpu.d_valid), .ready(l1_rx.u_cpu.d_ready));
-    retire_log #(.NAME("c_rx@3")) t_l3_rx (.clk(clk), .rst(rst),
-        .pc(l3_rx.u_cpu.i_addr), .instr(l3_rx.u_cpu.i_data),
-        .we(l3_rx.u_cpu.u_rf.we), .rd(l3_rx.u_cpu.u_rf.rd), .wd(l3_rx.u_cpu.u_rf.wd),
-        .daddr(l3_rx.u_cpu.d_addr), .dwdata(l3_rx.u_cpu.d_wdata), .wstrb(l3_rx.u_cpu.d_wstrb),
-        .valid(l3_rx.u_cpu.d_valid), .ready(l3_rx.u_cpu.d_ready));
+    `TRACE("c_rx", t_c_rx, c_rx)
+    `TRACE("c_rx@1", t_l1_rx, l1_rx)
+    `TRACE("c_rx@3", t_l3_rx, l3_rx)
 
     // clocked RAM: `make trace PROG=p_mem LAT=sync`
-    retire_log #(.NAME("p_arith@sync")) t_sr_arith (.clk(clk), .rst(rst),
-        .pc(sr_arith.u_cpu.i_addr), .instr(sr_arith.u_cpu.i_data),
-        .we(sr_arith.u_cpu.u_rf.we), .rd(sr_arith.u_cpu.u_rf.rd), .wd(sr_arith.u_cpu.u_rf.wd),
-        .daddr(sr_arith.u_cpu.d_addr), .dwdata(sr_arith.u_cpu.d_wdata), .wstrb(sr_arith.u_cpu.d_wstrb),
-        .valid(sr_arith.u_cpu.d_valid), .ready(sr_arith.u_cpu.d_ready));
-    retire_log #(.NAME("p_mem@sync")) t_sr_mem (.clk(clk), .rst(rst),
-        .pc(sr_mem.u_cpu.i_addr), .instr(sr_mem.u_cpu.i_data),
-        .we(sr_mem.u_cpu.u_rf.we), .rd(sr_mem.u_cpu.u_rf.rd), .wd(sr_mem.u_cpu.u_rf.wd),
-        .daddr(sr_mem.u_cpu.d_addr), .dwdata(sr_mem.u_cpu.d_wdata), .wstrb(sr_mem.u_cpu.d_wstrb),
-        .valid(sr_mem.u_cpu.d_valid), .ready(sr_mem.u_cpu.d_ready));
-    retire_log #(.NAME("p_branch@sync")) t_sr_branch (.clk(clk), .rst(rst),
-        .pc(sr_branch.u_cpu.i_addr), .instr(sr_branch.u_cpu.i_data),
-        .we(sr_branch.u_cpu.u_rf.we), .rd(sr_branch.u_cpu.u_rf.rd), .wd(sr_branch.u_cpu.u_rf.wd),
-        .daddr(sr_branch.u_cpu.d_addr), .dwdata(sr_branch.u_cpu.d_wdata), .wstrb(sr_branch.u_cpu.d_wstrb),
-        .valid(sr_branch.u_cpu.d_valid), .ready(sr_branch.u_cpu.d_ready));
-    retire_log #(.NAME("p_jump@sync")) t_sr_jump (.clk(clk), .rst(rst),
-        .pc(sr_jump.u_cpu.i_addr), .instr(sr_jump.u_cpu.i_data),
-        .we(sr_jump.u_cpu.u_rf.we), .rd(sr_jump.u_cpu.u_rf.rd), .wd(sr_jump.u_cpu.u_rf.wd),
-        .daddr(sr_jump.u_cpu.d_addr), .dwdata(sr_jump.u_cpu.d_wdata), .wstrb(sr_jump.u_cpu.d_wstrb),
-        .valid(sr_jump.u_cpu.d_valid), .ready(sr_jump.u_cpu.d_ready));
-    retire_log #(.NAME("p_hello@sync")) t_sr_hello (.clk(clk), .rst(rst),
-        .pc(sr_hello.u_cpu.i_addr), .instr(sr_hello.u_cpu.i_data),
-        .we(sr_hello.u_cpu.u_rf.we), .rd(sr_hello.u_cpu.u_rf.rd), .wd(sr_hello.u_cpu.u_rf.wd),
-        .daddr(sr_hello.u_cpu.d_addr), .dwdata(sr_hello.u_cpu.d_wdata), .wstrb(sr_hello.u_cpu.d_wstrb),
-        .valid(sr_hello.u_cpu.d_valid), .ready(sr_hello.u_cpu.d_ready));
-    retire_log #(.NAME("c_basics@sync")) t_sr_cb (.clk(clk), .rst(rst),
-        .pc(sr_cb.u_cpu.i_addr), .instr(sr_cb.u_cpu.i_data),
-        .we(sr_cb.u_cpu.u_rf.we), .rd(sr_cb.u_cpu.u_rf.rd), .wd(sr_cb.u_cpu.u_rf.wd),
-        .daddr(sr_cb.u_cpu.d_addr), .dwdata(sr_cb.u_cpu.d_wdata), .wstrb(sr_cb.u_cpu.d_wstrb),
-        .valid(sr_cb.u_cpu.d_valid), .ready(sr_cb.u_cpu.d_ready));
-    retire_log #(.NAME("c_rx@sync")) t_sr_rx (.clk(clk), .rst(rst),
-        .pc(sr_rx.u_cpu.i_addr), .instr(sr_rx.u_cpu.i_data),
-        .we(sr_rx.u_cpu.u_rf.we), .rd(sr_rx.u_cpu.u_rf.rd), .wd(sr_rx.u_cpu.u_rf.wd),
-        .daddr(sr_rx.u_cpu.d_addr), .dwdata(sr_rx.u_cpu.d_wdata), .wstrb(sr_rx.u_cpu.d_wstrb),
-        .valid(sr_rx.u_cpu.d_valid), .ready(sr_rx.u_cpu.d_ready));
+    `TRACE("p_arith@sync", t_sr_arith, sr_arith)
+    `TRACE("p_mem@sync", t_sr_mem, sr_mem)
+    `TRACE("p_branch@sync", t_sr_branch, sr_branch)
+    `TRACE("p_jump@sync", t_sr_jump, sr_jump)
+    `TRACE("p_csr", t_c_csr, c_csr)
+    `TRACE("p_csr@1", t_l1_csr, l1_csr)
+    `TRACE("p_csr@3", t_l3_csr, l3_csr)
+    `TRACE("p_csr@sync", t_sr_csr, sr_csr)
+    `TRACE("p_hello@sync", t_sr_hello, sr_hello)
+    `TRACE("c_basics@sync", t_sr_cb, sr_cb)
+    `TRACE("c_rx@sync", t_sr_rx, sr_rx)
+
+    `TRACE("c_counters", t_c_ct, c_ct)
+    `TRACE("c_counters@1", t_l1_ct, l1_ct)
+    `TRACE("c_counters@3", t_l3_ct, l3_ct)
+    `TRACE("c_counters@sync", t_sr_ct, sr_ct)
 
     // Every SoC has reached its final `jal x0, 0` (=== so X counts as not yet).
     wire all_done =
@@ -585,7 +591,15 @@ module soc_tb;
         (c_rx.u_cpu.i_data === 32'h0000006F) &&
         (l1_rx.u_cpu.i_data === 32'h0000006F) &&
         (l3_rx.u_cpu.i_data === 32'h0000006F) &&
-        (sr_rx.u_cpu.i_data === 32'h0000006F);
+        (sr_rx.u_cpu.i_data === 32'h0000006F) &&
+        (c_csr.u_cpu.i_data === 32'h0000006F) &&
+        (l1_csr.u_cpu.i_data === 32'h0000006F) &&
+        (l3_csr.u_cpu.i_data === 32'h0000006F) &&
+        (sr_csr.u_cpu.i_data === 32'h0000006F) &&
+        (c_ct.u_cpu.i_data === 32'h0000006F) &&
+        (l1_ct.u_cpu.i_data === 32'h0000006F) &&
+        (l3_ct.u_cpu.i_data === 32'h0000006F) &&
+        (sr_ct.u_cpu.i_data === 32'h0000006F);
 
     initial clk = 0;
     always #5 clk = ~clk;
@@ -650,6 +664,9 @@ module soc_tb;
         `CHECK_SERIAL(m_c_cb, s_c_cb, c_cb_rx_at_exit, "L0 ", "c_basics")
         `CHECK_RX(c_rx, s_c_rx, y_c_rx, "L0 ")
         `CHECK_SERIAL(m_c_rx, s_c_rx, c_rx_rx_at_exit, "L0 ", "c_rx")
+        `CHECK_CSR(c_csr, "L0 ")
+        `CHECK_C(c_ct, s_c_ct, "L0 ", "c_counters")
+        `CHECK_SERIAL(m_c_ct, s_c_ct, c_ct_rx_at_exit, "L0 ", "c_counters")
         $display("--- RAM latency 1 -------------------------------------------");
         `CHECK_ARITH(l1_arith, "L1 ")
         `CHECK_MEM(l1_mem, "L1 ")
@@ -661,6 +678,9 @@ module soc_tb;
         `CHECK_SERIAL(m_l1_cb, s_l1_cb, l1_cb_rx_at_exit, "L1 ", "c_basics")
         `CHECK_RX(l1_rx, s_l1_rx, y_l1_rx, "L1 ")
         `CHECK_SERIAL(m_l1_rx, s_l1_rx, l1_rx_rx_at_exit, "L1 ", "c_rx")
+        `CHECK_CSR(l1_csr, "L1 ")
+        `CHECK_C(l1_ct, s_l1_ct, "L1 ", "c_counters")
+        `CHECK_SERIAL(m_l1_ct, s_l1_ct, l1_ct_rx_at_exit, "L1 ", "c_counters")
         $display("--- RAM latency 3 -------------------------------------------");
         `CHECK_ARITH(l3_arith, "L3 ")
         `CHECK_MEM(l3_mem, "L3 ")
@@ -672,6 +692,9 @@ module soc_tb;
         `CHECK_SERIAL(m_l3_cb, s_l3_cb, l3_cb_rx_at_exit, "L3 ", "c_basics")
         `CHECK_RX(l3_rx, s_l3_rx, y_l3_rx, "L3 ")
         `CHECK_SERIAL(m_l3_rx, s_l3_rx, l3_rx_rx_at_exit, "L3 ", "c_rx")
+        `CHECK_CSR(l3_csr, "L3 ")
+        `CHECK_C(l3_ct, s_l3_ct, "L3 ", "c_counters")
+        `CHECK_SERIAL(m_l3_ct, s_l3_ct, l3_ct_rx_at_exit, "L3 ", "c_counters")
         $display("--- clocked RAM (ram_sync) -----------------------------------");
         `CHECK_ARITH(sr_arith, "SR ")
         `CHECK_MEM(sr_mem, "SR ")
@@ -683,6 +706,9 @@ module soc_tb;
         `CHECK_SERIAL(m_sr_cb, s_sr_cb, sr_cb_rx_at_exit, "SR ", "c_basics")
         `CHECK_RX(sr_rx, s_sr_rx, y_sr_rx, "SR ")
         `CHECK_SERIAL(m_sr_rx, s_sr_rx, sr_rx_rx_at_exit, "SR ", "c_rx")
+        `CHECK_CSR(sr_csr, "SR ")
+        `CHECK_C(sr_ct, s_sr_ct, "SR ", "c_counters")
+        `CHECK_SERIAL(m_sr_ct, s_sr_ct, sr_ct_rx_at_exit, "SR ", "c_counters")
 
         $display("--------------------------------------------------");
         if (errors == 0) $display("SOC: ALL TESTS PASSED (%0d checks)", checks);

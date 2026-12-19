@@ -23,8 +23,9 @@
 //   store    ALU computes rs1 + imm   -> the effective address
 //
 // So alu_a_src / alu_b_src / alu_op are DEFINED for every instruction. There
-// are no don't-cares in this module, and the testbench checks all twelve
-// outputs on all forty-three vectors. Note this means branches do NOT use the
+// are no don't-cares in this module, and the testbench checks all thirteen
+// outputs on every vector. (CSR instructions use no address and leave the ALU
+// on its defaults: rs1 + rs2, a result nobody reads.) Note this means branches do NOT use the
 // ALU to compare — cpu.v gets a separate comparator, which is why `branch` is
 // a single bit here and funct3 does the rest downstream.
 //
@@ -82,6 +83,7 @@ module control (
     output reg        branch,         // 1 = conditional branch (cpu.v compares)
     output reg        jump,           // 1 = jal
     output reg        jalr,           // 1 = jalr
+    output reg        csr,            // 1 = csrrw/csrrs/csrrc(i): csr.v reads/writes
     output reg        illegal         // 1 = unrecognised opcode or funct3
 );
 
@@ -97,6 +99,7 @@ module control (
         load_unsigned = 1'b0;
         mem_size = `SZ_W;
         jump = 1'b0;
+        csr = 1'b0;
         alu_b_src = `B_RS2;
         alu_a_src = `A_RS1;
         result_src = `RES_ALU;
@@ -209,6 +212,22 @@ module control (
             illegal = 1'b0;
             reg_write = 1'b1;
             result_src = `RES_ALU;
+        end
+        // CSR instructions: rd gets the CSR's old value, the CSR gets a new one
+        // (funct3[1:0]: 01 write, 10 set bits, 11 clear bits; funct3[2]: the
+        // source is the 5-bit immediate in the rs1 field, not register rs1).
+        // Which CSRs exist, and which are read-only, is csr.v's business: it
+        // flags the rest as illegal itself. funct3 000 is ecall/ebreak/mret:
+        // illegal until there are traps. 100 is not allocated.
+        `OP_SYSTEM: begin
+            case (funct3)
+                3'b001, 3'b010, 3'b011, 3'b101, 3'b110, 3'b111: begin
+                    csr = 1'b1;
+                    reg_write = 1'b1;
+                    result_src = `RES_CSR;
+                end
+                default: illegal = 1'b1;
+            endcase
         end
         default: begin
             illegal = 1'b1;

@@ -49,15 +49,24 @@ endmodule
 //
 // Single-cycle only: on every cycle out of reset the instruction being fetched
 // either retires on the closing edge or, if it is a load/store whose target is
-// not ready, waits; its architectural effects are exactly the register-file and
-// memory writes on the edge where it retires. Sampling on the posedge reads
-// those values before the edge's non-blocking updates land, so they still
+// not ready, waits; its architectural effects are exactly the register-file,
+// CSR and memory writes on the edge where it retires. Sampling on the posedge
+// reads those values before the edge's non-blocking updates land, so they still
 // belong to the instruction that is finishing.
 //
-// Taps the CPU's fetch and data ports plus the u_rf write port, never cpu.v's
-// internal signal names. Watching the CPU's data port rather than the RAM's
-// means stores to any target (RAM, console, ...) show up in the log. A pipelined core retires at writeback, not at fetch,
-// so it will have to export its own retire signals (cf. RISC-V's RVFI).
+// Taps the CPU's fetch and data ports, the u_rf write port and the u_csr write
+// (csr_we: a CSR really changes), never cpu.v's other internal signals.
+// Watching the CPU's data port rather than the RAM's means stores to any target
+// (RAM, console, ...) show up in the log. A pipelined core retires at
+// writeback, not at fetch, so it will have to export its own retire signals
+// (cf. RISC-V's RVFI).
+//
+// The log must be the same on every memory and every future core, so a value
+// that depends on timing is not printed: a register read from the cycle
+// counter (cycle, cycleh, mcycle, mcycleh) shows as "(cycles)", and so does a
+// cycle CSR's new value when set/clear computed it from the old one. Values
+// computed from those later (e.g. a difference of two reads) still differ:
+// such programs (p_csr) can only have their stores compared.
 //
 // Output is machine-readable ("RETIRE n pc instr effect..."); tb/annotate.py
 // formats it and adds the disassembly.
@@ -70,12 +79,23 @@ module retire_log #(parameter [8*16:1] NAME = "") (
     input wire [31:0] wd,
     input wire [31:0] daddr, dwdata,
     input wire [3:0]  wstrb,
-    input wire        valid, ready
+    input wire        valid, ready,
+    input wire        csr_we,           // a CSR is written on this edge
+    input wire [11:0] csr_addr,
+    input wire [31:0] csr_wdata
 );
     reg [8*16:1] want;
     reg          on, halted;
     integer      n, cycles;
     wire [31:0]  base = {daddr[31:2], 2'b00};
+
+    // A CSR instruction on a cycle CSR: its rd value is the time; a set or clear
+    // on it (funct3[1:0] != 01) writes a value computed from the time.
+    wire is_csr     = (instr[6:0] == 7'b1110011) && (instr[13:12] != 2'b00);
+    wire cyc_csr    = (instr[31:20] == 12'hC00) || (instr[31:20] == 12'hC80) ||
+                      (instr[31:20] == 12'hB00) || (instr[31:20] == 12'hB80);
+    wire rd_timed   = is_csr && cyc_csr;
+    wire csr_timed  = rd_timed && (instr[13:12] != 2'b01);
 
     initial begin
         on = 1'b0; halted = 1'b0; n = 0; cycles = 0;
@@ -89,19 +109,27 @@ module retire_log #(parameter [8*16:1] NAME = "") (
       cycles = cycles + 1;
       if (!valid || ready) begin
         n = n + 1;
-        if (we && rd != 5'd0)
-            $display("RETIRE %0d %08h %08h x%0d <- %08h", n, pc, instr, rd, wd);
-        else case (wstrb)
-            4'b1111: $display("RETIRE %0d %08h %08h mem32[%08h] <- %08h", n, pc, instr, base,      dwdata);
-            4'b0011: $display("RETIRE %0d %08h %08h mem16[%08h] <- %04h", n, pc, instr, base,      dwdata[15:0]);
-            4'b1100: $display("RETIRE %0d %08h %08h mem16[%08h] <- %04h", n, pc, instr, base + 2,  dwdata[31:16]);
-            4'b0001: $display("RETIRE %0d %08h %08h mem8[%08h] <- %02h",  n, pc, instr, base,      dwdata[7:0]);
-            4'b0010: $display("RETIRE %0d %08h %08h mem8[%08h] <- %02h",  n, pc, instr, base + 1,  dwdata[15:8]);
-            4'b0100: $display("RETIRE %0d %08h %08h mem8[%08h] <- %02h",  n, pc, instr, base + 2,  dwdata[23:16]);
-            4'b1000: $display("RETIRE %0d %08h %08h mem8[%08h] <- %02h",  n, pc, instr, base + 3,  dwdata[31:24]);
-            4'b0000: $display("RETIRE %0d %08h %08h", n, pc, instr);   // no architectural write
-            default: $display("RETIRE %0d %08h %08h ?? wstrb=%b", n, pc, instr, wstrb);
+        $write("RETIRE %0d %08h %08h", n, pc, instr);
+        if (we && rd != 5'd0) begin
+            if (rd_timed) $write(" x%0d <- (cycles)", rd);
+            else          $write(" x%0d <- %08h", rd, wd);
+        end
+        if (csr_we) begin
+            if (csr_timed) $write(" csr[%03h] <- (cycles)", csr_addr);
+            else           $write(" csr[%03h] <- %08h", csr_addr, csr_wdata);
+        end
+        case (wstrb)
+            4'b1111: $write(" mem32[%08h] <- %08h", base,     dwdata);
+            4'b0011: $write(" mem16[%08h] <- %04h", base,     dwdata[15:0]);
+            4'b1100: $write(" mem16[%08h] <- %04h", base + 2, dwdata[31:16]);
+            4'b0001: $write(" mem8[%08h] <- %02h",  base,     dwdata[7:0]);
+            4'b0010: $write(" mem8[%08h] <- %02h",  base + 1, dwdata[15:8]);
+            4'b0100: $write(" mem8[%08h] <- %02h",  base + 2, dwdata[23:16]);
+            4'b1000: $write(" mem8[%08h] <- %02h",  base + 3, dwdata[31:24]);
+            4'b0000: ;                                          // no store
+            default: $write(" ?? wstrb=%b", wstrb);
         endcase
+        $display("");
         // `jal x0, 0` jumps to itself: the program has finished. Stop logging.
         if (instr == 32'h0000006f) begin
             halted = 1'b1;

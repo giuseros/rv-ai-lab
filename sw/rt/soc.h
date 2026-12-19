@@ -59,6 +59,58 @@ static inline __attribute__((noreturn)) void exit(int code)
     for (;;) { }        // the testbench stops here; real hardware would idle
 }
 
+// ---- CSRs: the counters (rtl/csr.v) ----
+// A CSR is reached only through its own instructions, never by a load or a
+// store, so C needs inline assembly. `name` is the CSR's assembler name
+// (cycle, minstret, mcycleh, ...), pasted into the instruction text.
+//   __volatile__  the asm has an effect the compiler can't see, so it stays
+//                 where it is written and is never dropped. Without it GCC
+//                 treats the read as a calculation it may move (out of a loop,
+//                 before the csrw it was meant to follow: tb/c_counters.c
+//                 catches that), and without "memory" as well it merges two
+//                 reads into one (rdcycle() - rdcycle() became a constant 0).
+//   "memory"      the asm may touch any memory, so no load or store moves
+//                 across it: the code being measured stays between the two
+//                 reads. (GCC 13 doesn't move them across a volatile asm even
+//                 without it, but is allowed to.) Register-only arithmetic can
+//                 still move: give measured code its input from memory and
+//                 store its result.
+// The ({ ... }) is a GCC "statement expression": a block with a value.
+#define csr_read(name) ({ uint32_t v_; \
+        __asm__ __volatile__ ("csrr %0, " #name : "=r"(v_) : : "memory"); v_; })
+#define csr_write(name, v) \
+        __asm__ __volatile__ ("csrw " #name ", %0" : : "r"((uint32_t)(v)) : "memory")
+
+// The low 32 bits: enough to time anything shorter than 2^32 cycles (171 s at
+// 25 MHz). `end - start` in uint32_t arithmetic is right even if the counter
+// wrapped in between (modulo 2^32).
+static inline uint32_t rdcycle(void)   { return csr_read(cycle); }
+static inline uint32_t rdinstret(void) { return csr_read(instret); }
+
+// All 64 bits. Two instructions read the two halves, and the low half can
+// carry into the high one in between: high-then-low could pair the old high
+// with the new (wrapped) low, 2^32 too small. So read high, low, high again,
+// and retry until both highs agree: then no carry happened in between.
+static inline uint64_t rdcycle64(void)
+{
+    uint32_t hi, lo;
+    do {
+        hi = csr_read(cycleh);
+        lo = csr_read(cycle);
+    } while (csr_read(cycleh) != hi);
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline uint64_t rdinstret64(void)
+{
+    uint32_t hi, lo;
+    do {
+        hi = csr_read(instreth);
+        lo = csr_read(instret);
+    } while (csr_read(instreth) != hi);
+    return ((uint64_t)hi << 32) | lo;
+}
+
 // sw/rt/runtime.c
 // printf supports %d %i %u %x %X %c %s %p %%, '-' and '0' flags, a width, and
 // l/ll (ll = 64-bit). No precision, no floating point. The format attribute

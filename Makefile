@@ -36,7 +36,7 @@ endif
 # Test programs: .S -> .hex (one 32-bit little-endian word per line, for
 # $readmemh). This is the Phase 2 GCC flow in miniature.
 RISCV   := riscv64-unknown-elf
-ASFLAGS := -march=rv32i -mabi=ilp32
+ASFLAGS := -march=rv32i_zicsr -mabi=ilp32
 
 # Every tb/p_*.S and tb/c_*.c program, as the .hex image the soc testbench loads. The
 # soc simulation depends on these, so editing a program rebuilds it.
@@ -66,7 +66,7 @@ $(BUILD)/%.hex: tb/%.S | $(BUILD)
 # C programs (sw/<name>.c): compiled with the runtime in sw/rt/ (crt0 startup,
 # link.ld memory layout, soc.h + runtime.c library) and linked with libgcc,
 # which supplies multiply/divide on RV32I. No C library: -ffreestanding.
-CFLAGS := -march=rv32i -mabi=ilp32 -O2 -ffreestanding -nostdlib -nostartfiles \
+CFLAGS := -march=rv32i_zicsr -mabi=ilp32 -O2 -ffreestanding -nostdlib -nostartfiles \
           -Wall -Wextra -Wshadow -Isw/rt
 # Code and data share one RAM with no protection, so its single segment really is
 # read-write-execute; the linker's warning about that is expected here.

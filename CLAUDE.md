@@ -77,16 +77,19 @@ make load PROG=<prog>      # send sw/<prog>.c to the board's bootloader (bitstre
 make sim  MOD=boot         # the bootloader receiving c_basics and primes in sim (~3 min)
 make clean
 ```
-`MOD=soc` compiles all of `rtl/*.v`. The `.S -> .hex` rule is `as -march=rv32i
+`MOD=soc` compiles all of `rtl/*.v`. The `.S -> .hex` rule is `as -march=rv32i_zicsr
 -mabi=ilp32` -> `ld -m elf32lriscv -Ttext=0` -> `objcopy -O binary` -> `od -An -tx4 -v -w4`
 (one little-endian 32-bit word per line), plus `<prog>.hex.b0`..`.b3` (byte i of each
-word, one per line) for `ram_sync`'s byte lanes. C: `gcc -march=rv32i -mabi=ilp32 -O2
+word, one per line) for `ram_sync`'s byte lanes. C: `gcc -march=rv32i_zicsr -mabi=ilp32 -O2
 -ffreestanding -nostdlib -nostartfiles -T sw/rt/link.ld crt0.S runtime.c prog.c -lgcc`
-(libgcc supplies mul/div; there is no libc, `soc.h` is the whole library: `printf` and
+(`_zicsr` only lets the assembler accept CSR instructions; GCC never emits them itself,
+and every image stayed byte-identical. libgcc supplies mul/div; there is no libc, `soc.h` is the whole library: `printf` and
 `snprintf` (`%d %i %u %x %X %c %s %p %%`, `-`/`0` flags, width, `ll`; no `%f`, no
 precision), `puts` (which, unlike the standard one, adds NO newline), `print_dec`,
 `print_hex`, `getchar` (waits; no EOF), `RX_DATA`/`RX_STAT` and their flag bits, `exit`,
-`mem*`, `strlen`). `-Wshadow` is on. On this toolchain `int32_t` is
+`mem*`, `strlen`; counters: `rdcycle()`/`rdinstret()` (32-bit: differences are right
+across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_read(name)`/
+`csr_write(name, v)` (inline asm, `volatile` + `"memory"`)). `-Wshadow` is on. On this toolchain `int32_t` is
 `long`, so `printf("%d", an_int32)` warns: cast to `(int)` or use `%ld`.
 
 ## Conventions
@@ -102,7 +105,7 @@ precision), `puts` (which, unlike the standard one, adds NO newline), `print_dec
 - **Design test data so a wrong implementation gives a different answer.** Tests here
   have passed for the wrong reason four times:
   - `control_tb` replays all vectors after 8 "poison" instructions, so a latched output
-    can't hide behind a lucky predecessor (384 checks).
+    can't hide behind a lucky predecessor (522 checks).
   - `p_mem` uses words where the selected byte's sign bit differs from byte 0's;
     `0xAABBCCDD` (every byte negative) once hid a wrong-lane sign-extension bug.
   - `p_mem` stores non-zero bytes/halves to non-zero lanes; storing only `x0` (zero in
@@ -121,20 +124,25 @@ precision), `puts` (which, unlike the standard one, adds NO newline), `print_dec
   is why unit tests stay even when system tests exist.
 - The **retire log** (`retire_log` in `tb/tb_lib.v`, formatted by `tb/annotate.py`) is the
   reference for future microarchitectures: a pipelined core must retire exactly the same
-  lines. It taps the CPU's ports (so stores to any target appear) and the `u_rf` write
-  port; a pipelined core must export its own retire signals.
+  lines. It taps the CPU's ports (so stores to any target appear), the `u_rf` write
+  port and the `u_csr` write (`csr[b82] <- ...`); a pipelined core must export its own
+  retire signals. Timing-dependent values are not printed: a register read from a cycle
+  CSR, or a cycle CSR set/cleared from its old value, shows as `(cycles)`. `soc_tb`
+  instantiates it through `` `TRACE(name, instance, soc) ``.
 - Stimulus changes on the opposite clock edge from the one the DUT samples (e.g. reset
   is released on a negedge).
 - `soc_tb` runs every `tb/p_*.S` and `tb/c_*.c` at memory latency 0, 1 and 3 and on the
-  clocked RAM (28 SoCs; per-program checks are `` `define `` macros taking the instance
+  clocked RAM (36 SoCs; per-program checks are `` `define `` macros taking the instance
   name), runs until every SoC reaches its final `jal x0, 0` (timeout otherwise), and
   checks state through hierarchical references, so instance names are a contract:
   **`soc.v` names `u_cpu` and `g_mem.u_mem`, and `g_mem.word(n)` reads RAM word n
-  whichever RAM it is; `cpu.v` names `u_rf`**. Never check `u_rf.regs[0]`: x0 is a
+  whichever RAM it is; `cpu.v` names `u_rf` and `u_csr`**. Never check `u_rf.regs[0]`: x0 is a
   read-mux constant, the array slot is X. The retire log must be identical on every RAM
   (`make trace PROG=c_basics` vs `LAT=sync`); only the cycle count may differ. Except for
   programs that wait for input (`c_rx`): how often a poll loop goes round depends on
-  timing, so there only the stores and the bytes received must be identical.
+  timing, so there only the stores and the bytes received must be identical. And for
+  `p_csr`: a value computed from two cycle reads (`x8`, cycles for 6 instructions) differs.
+  Tests check `instret` exactly and `cycle` only by properties (>=, <).
 - Every `soc` instance must drive `serial_rx`: tie it to `1'b1` (idle) if nothing types.
   `c_rx` gets `rx_typist` (in `soc_tb.v`), which types the next script item each time the
   program prints a prompt (`>`), through `uart_driver`.
@@ -157,7 +165,16 @@ precision), `puts` (which, unlike the standard one, adds NO newline), `print_dec
   lui/auipc), so `alu_a_src`/`alu_b_src`/`alu_op` are defined for every instruction.
   Branch comparison is a separate comparator in `cpu.v` driven by funct3.
 - Illegal instructions (unknown opcode or unallocated funct3) force `reg_write` and
-  `mem_write` to 0. Writes are also gated off during reset.
+  `mem_write` to 0. Writes are also gated off during reset. `cpu.v`'s `bad` = control's
+  `illegal` OR `csr.v`'s (unknown CSR, write to a read-only one): no register, store or
+  CSR write, and not counted in `minstret` (as it will be once illegal instructions trap).
+- **CSRs** (`csr.v`, `csr_defs.vh`): a second register file, 12-bit addresses, 32-bit
+  CSRs. Today `mcycle`/`minstret` (+`h`, writable, `0xB00/B02/B80/B82`) and their read-only
+  copies `cycle`/`instret` (+`h`, `0xC00/C02/C80/C82`), two 64-bit counters. Read-only =
+  address bits 11:10 = `11`. `csrrs`/`csrrc` with rs1 FIELD 0 do not write (so `rdcycle`
+  is legal); a register holding 0 does. A write beats the increment in the same cycle
+  (the spec's rule for `minstret`; `mcycle` too). `retire` = `!rst && !stall && !bad`.
+  `time` is illegal until there is a timer; `ecall`/`ebreak`/`mret` until traps.
 
 ## Status and roadmap
 - **Phase 1 — done.** Single-cycle core: regfile, alu, decoder, memory, control, cpu.
@@ -299,8 +316,23 @@ precision), `puts` (which, unlike the standard one, adds NO newline), `print_dec
     (in `build.tcl`): in the default mode the MAX 10 can't initialise RAM. Check a RAM
     with a synthesis-only run first (minutes) and read the map report's RAM Summary
     (Mode, MIF column) before a full build.
-- **Then, open-ended:** CSRs and exceptions (today an illegal instruction, misaligned
-  access or null-pointer write fails silently), which also gives performance counters
-  (`rdcycle`/`rdinstret`) to measure everything after; a pipelined core (hazards,
-  forwarding, branch prediction); caches in front of a slower memory; the M extension;
-  a matmul accelerator; eventually an FPGA.
+- **Phase 4 — the plan, in order** (agreed 2026-11-24):
+  1. **Counters and traps.** Zicsr; `cycle`/`instret` (`rdcycle`/`rdinstret`) so the core
+     measures itself, on the board too (**counters: done, verified on the board**: `csr.v`, `csr_tb` 4,098
+     checks vs a model, 14/16 mutants (1 equivalent, 1 dead `!illegal` removed);
+     `control_tb` SYSTEM vectors, 7/7; `tb/p_csr.S` in `soc_tb`; `cpu.v` wiring 10/10;
+     `soc.h` helpers + `tb/c_counters.c`: 64-bit reads swept across a carry, 5/6 mutants,
+     the survivor (no `"memory"` clobber) equivalent under GCC 13; `sw/cpi.c` prints
+     cycles/instructions/CPI per loop: on `ram_sync` a load costs 2 cycles, a store 1,
+     a libgcc multiply ~180, a divide ~250; on the DE10-Lite (`make load PROG=cpi`) every
+     line matches `make run PROG=cpi SYNC=1` exactly, except printing: 2,168 cycles a
+     character = 10 bits of 217 cycles at 25 MHz / 115200 baud; bootloader bitstream with
+     CSRs: 3,837 LEs, 1,342 registers, Fmax 30.3 MHz slow corner, slack +7.0 ns); then traps (`mtvec`, `mepc`, `mcause`, `mret`):
+     today an illegal instruction, misaligned access or null-pointer write fails
+     silently. Defined on the single-cycle core first, as the reference for the rest.
+  2. **Debugger:** a GDB stub in software (`ebreak` breakpoints planted in RAM, GDB's
+     remote protocol over the UART). Try GDB's own software single-step first (the stub
+     reports no step); else a hardware step bit, not an instruction decoder in C.
+  3. **Pipeline** (hazards, forwarding, branch prediction).
+  4. **Caches** in front of a slower memory.
+  Later: the M extension, a matmul accelerator, more boards.
