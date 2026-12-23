@@ -1,0 +1,10 @@
+--target=riscv32-unknown-elf
+-march=rv32i_zicsr
+-mabi=ilp32
+-std=gnu17
+-O2
+-ffreestanding
+-Isw/rt
+-Wall
+-Wextra
+-Wshadow

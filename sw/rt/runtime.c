@@ -1,8 +1,9 @@
 // runtime.c — the handful of library functions every program gets
 //
-// Plain C with no assumptions about the hardware beyond putchar(). Note that
-// print_dec() divides by 10: on RV32I, which has no divide instruction, GCC
-// turns that into calls to __udivsi3/__umodsi3 in libgcc.
+// Plain C with no assumptions about the hardware beyond putchar() (and, for
+// traps, the frame trap.S builds). Note that print_dec() divides by 10: on
+// RV32I, which has no divide instruction, GCC turns that into calls to
+// __udivsi3/__umodsi3 in libgcc.
 
 #include "soc.h"
 #include <stdarg.h>     // freestanding: comes with the compiler, like stdint.h
@@ -236,4 +237,43 @@ int snprintf(char *buf, size_t size, const char *fmt, ...)
     if (size)
         buf[b.len < size ? b.len : size - 1] = '\0';
     return n;                           // the length it WOULD have had, like C's
+}
+
+// ---- traps: what happens when a program doesn't handle them itself ----
+
+const char *trap_cause_name(uint32_t cause)
+{
+    switch (cause) {
+    case TRAP_INSTR_MISALIGNED: return "instruction address misaligned";
+    case TRAP_ILLEGAL:          return "illegal instruction";
+    case TRAP_BREAKPOINT:       return "breakpoint";
+    case TRAP_LOAD_MISALIGNED:  return "load address misaligned";
+    case TRAP_STORE_MISALIGNED: return "store address misaligned";
+    case TRAP_ECALL:            return "ecall";
+    default:                    return "unknown cause";
+    }
+}
+
+// What went wrong, where, and every register at that moment; then exit with
+// 0xBAD000 + mcause.
+void trap_report(const struct trap_frame *f)
+{
+    static const char names[32][5] = {
+        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
+        "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
+        "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7",
+        "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+    };
+    printf("\ntrap: %s (mcause %u) at pc %08x, mtval %08x\n",
+           trap_cause_name(f->cause), (unsigned)f->cause, (unsigned)f->pc,
+           (unsigned)f->tval);
+    for (int n = 0; n < 32; n++)
+        printf("%4s %08x%s", names[n], (unsigned)f->x[n], (n % 4 == 3) ? "\n" : "  ");
+    exit((int)(TRAP_EXIT_BASE + f->cause));
+}
+
+// Weak: a program's own trap_handler replaces this one.
+__attribute__((weak)) void trap_handler(struct trap_frame *f)
+{
+    trap_report(f);
 }

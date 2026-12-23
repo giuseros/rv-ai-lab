@@ -43,7 +43,7 @@ tb/<mod>_tb.v    self-checking testbench      tb/p_*.S   regression programs (so
 tb/tb_lib.v      console_sink, retire_log,    tb/c_*.c   C regression programs (soc_tb)
                  uart_monitor / uart_driver (the PC's receiving / sending end of a serial line)
 tb/run_tb.v      runs any one program         sw/        programs to run (make run)
-sw/rt/           C runtime: crt0.S, link.ld, soc.h, runtime.c   sw/boot.c  the bootloader
+sw/rt/           C runtime: crt0.S, trap.S, link.ld, soc.h, runtime.c   sw/boot.c  the bootloader
 tools/           host-side scripts: load.py (send a program to the bootloader, then a
                  terminal; standard library only, no pyserial)
 boards/<board>/  one folder per FPGA board: <top>_top.v + <top>_top_tb.v (blinky = smoke
@@ -65,7 +65,8 @@ make build/<prog>.hex      # assemble sw/ or tb/<prog>.S into a $readmemh image
 make dis   PROG=<prog>     # disassemble a test program
 make trace PROG=<prog>     # retire log: one line per executed instruction + its effect
                            #   ends with instructions, cycles and CPI; LAT=1|3 for slow RAM,
-                           #   LAT=sync for the clocked RAM
+                           #   LAT=sync for the clocked RAM. Runs all of soc_tb, so only for
+                           #   its programs; any other: make run PROG=<prog> TRACE=1
 make fpga-sim BOARD=<b> TOP=<t>   # simulate boards/<b>/<t>_top.v with its testbench
 make fpga     BOARD=<b> TOP=<t>   # Quartus: synthesise, fit, assemble, time; report LEs/Fmax
 make program  BOARD=<b> TOP=<t>   # load the .sof over JTAG (volatile: gone at power-off)
@@ -81,7 +82,7 @@ make clean
 -mabi=ilp32` -> `ld -m elf32lriscv -Ttext=0` -> `objcopy -O binary` -> `od -An -tx4 -v -w4`
 (one little-endian 32-bit word per line), plus `<prog>.hex.b0`..`.b3` (byte i of each
 word, one per line) for `ram_sync`'s byte lanes. C: `gcc -march=rv32i_zicsr -mabi=ilp32 -O2
--ffreestanding -nostdlib -nostartfiles -T sw/rt/link.ld crt0.S runtime.c prog.c -lgcc`
+-ffreestanding -nostdlib -nostartfiles -T sw/rt/link.ld crt0.S trap.S runtime.c prog.c -lgcc` (the bootloader: crt0.S alone)
 (`_zicsr` only lets the assembler accept CSR instructions; GCC never emits them itself,
 and every image stayed byte-identical. libgcc supplies mul/div; there is no libc, `soc.h` is the whole library: `printf` and
 `snprintf` (`%d %i %u %x %X %c %s %p %%`, `-`/`0` flags, width, `ll`; no `%f`, no
@@ -89,7 +90,9 @@ precision), `puts` (which, unlike the standard one, adds NO newline), `print_dec
 `print_hex`, `getchar` (waits; no EOF), `RX_DATA`/`RX_STAT` and their flag bits, `exit`,
 `mem*`, `strlen`; counters: `rdcycle()`/`rdinstret()` (32-bit: differences are right
 across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_read(name)`/
-`csr_write(name, v)` (inline asm, `volatile` + `"memory"`)). `-Wshadow` is on. On this toolchain `int32_t` is
+`csr_write(name, v)` (inline asm, `volatile` + `"memory"`); traps: `struct trap_frame`,
+`trap_handler` (weak: define your own), `trap_report`, `trap_cause_name`, `TRAP_*`).
+`-Wshadow` is on. On this toolchain `int32_t` is
 `long`, so `printf("%d", an_int32)` warns: cast to `(int)` or use `%ld`.
 
 ## Conventions
@@ -125,14 +128,15 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
 - The **retire log** (`retire_log` in `tb/tb_lib.v`, formatted by `tb/annotate.py`) is the
   reference for future microarchitectures: a pipelined core must retire exactly the same
   lines. It taps the CPU's ports (so stores to any target appear), the `u_rf` write
-  port and the `u_csr` write (`csr[b82] <- ...`); a pipelined core must export its own
-  retire signals. Timing-dependent values are not printed: a register read from a cycle
+  port, the `u_csr` write (`csr[b82] <- ...`, the value the CSR takes: `csr.v`'s `wnew`,
+  after its fixed bits) and `u_csr`'s trap input (a trapping instruction's line is only
+  `trap mcause=... mtval=...`); a pipelined core must export its own retire signals. Timing-dependent values are not printed: a register read from a cycle
   CSR, or a cycle CSR set/cleared from its old value, shows as `(cycles)`. `soc_tb`
   instantiates it through `` `TRACE(name, instance, soc) ``.
 - Stimulus changes on the opposite clock edge from the one the DUT samples (e.g. reset
   is released on a negedge).
 - `soc_tb` runs every `tb/p_*.S` and `tb/c_*.c` at memory latency 0, 1 and 3 and on the
-  clocked RAM (36 SoCs; per-program checks are `` `define `` macros taking the instance
+  clocked RAM (44 SoCs; per-program checks are `` `define `` macros taking the instance
   name), runs until every SoC reaches its final `jal x0, 0` (timeout otherwise), and
   checks state through hierarchical references, so instance names are a contract:
   **`soc.v` names `u_cpu` and `g_mem.u_mem`, and `g_mem.word(n)` reads RAM word n
@@ -166,15 +170,44 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
   Branch comparison is a separate comparator in `cpu.v` driven by funct3.
 - Illegal instructions (unknown opcode or unallocated funct3) force `reg_write` and
   `mem_write` to 0. Writes are also gated off during reset. `cpu.v`'s `bad` = control's
-  `illegal` OR `csr.v`'s (unknown CSR, write to a read-only one): no register, store or
-  CSR write, and not counted in `minstret` (as it will be once illegal instructions trap).
+  `illegal` OR `csr.v`'s (unknown CSR, write to a read-only one).
+- **Traps** (exceptions only, no interrupts yet; direct mode: every trap to `mtvec`).
+  `cpu.v`'s `trap` = `bad` (mcause 2, mtval = the instruction), `ebreak` (3, its PC),
+  `ecall` (11, 0), a taken jump/branch to a target with bit 1 set (0, the target; on
+  the jump, not the target), a halfword at an odd address or a word not at a multiple
+  of 4 (4 load / 6 store, the address; bytes never). A trapping instruction has no
+  effect: no register, store or CSR write, no bus request (`d_valid` low for a
+  misaligned access), not counted in `minstret`. On the same edge `csr.v` records
+  `mepc` = its PC, `mcause`, `mtval`, MPIE <- MIE, MIE <- 0, and PC <- `mtvec`. `mret`
+  (it retires): PC <- `mepc`, MIE <- MPIE, MPIE <- 1. A handler continuing after the
+  trapping instruction adds 4 to `mepc`. Trap beats `mret` beats a CSR write. Misaligned
+  accesses trap rather than being split: GCC never emits them, so they are bugs.
+- **Traps in the C runtime.** crt0 first sets `mtvec` = `trap_entry` (a weak symbol:
+  the bootloader links crt0 without `trap.S`, so its `mtvec` stays 0) and zeroes all 31
+  registers (a trap report prints them all; `tp` is never written by C, and in sim a
+  never-written register is X). `trap.S` saves every register into a 144-byte frame on
+  the program's own stack (`soc.h`'s `struct trap_frame`: `x[32]`, `pc`, `cause`, `tval`,
+  `status`; no `mscratch`), reloads `gp` (C needs it; assembly or a debugger may have
+  changed it), calls `trap_handler(f)`, then reloads every register, `mepc` and
+  `mstatus` from the frame and `mret`s: a handler changes the program by changing `*f`.
+  `pc`/`status` are in the frame so that a trap inside the handler (nesting) restores
+  each level's own. The default `trap_handler` (weak) is `trap_report`: cause, pc,
+  mtval, all 32 registers, then exit `0xBAD000 + mcause` (`BAD004` on the displays).
+  Limit: a misaligned `sp` traps again on the first save, forever.
+  `control.v` decodes `ecall`/`ebreak`/`mret` from instr[31:20] with rs1 = rd = 0;
+  `wfi` (until interrupts), `sret`/`uret`, `sfence.vma` are illegal.
 - **CSRs** (`csr.v`, `csr_defs.vh`): a second register file, 12-bit addresses, 32-bit
-  CSRs. Today `mcycle`/`minstret` (+`h`, writable, `0xB00/B02/B80/B82`) and their read-only
+  CSRs. `mcycle`/`minstret` (+`h`, writable, `0xB00/B02/B80/B82`) and their read-only
   copies `cycle`/`instret` (+`h`, `0xC00/C02/C80/C82`), two 64-bit counters. Read-only =
   address bits 11:10 = `11`. `csrrs`/`csrrc` with rs1 FIELD 0 do not write (so `rdcycle`
   is legal); a register holding 0 does. A write beats the increment in the same cycle
-  (the spec's rule for `minstret`; `mcycle` too). `retire` = `!rst && !stall && !bad`.
-  `time` is illegal until there is a timer; `ecall`/`ebreak`/`mret` until traps.
+  (the spec's rule for `minstret`; `mcycle` too). `retire` = `!rst && !stall && !trap`.
+  Trap CSRs: `mstatus` (only MIE bit 3, MPIE bit 7; MPP reads `11`: `0x1800` after
+  reset), `mtvec` (MODE bits 1:0 read 0), `mepc` (1:0 read 0), `mcause`, `mtval`,
+  `mscratch`; all reset to 0. Constants the spec requires: `misa` = `0x40000100` (RV32I,
+  writes ignored), `mie`/`mip`/`mstatush` = 0, IDs `0xF11`-`F15` = 0 (read-only).
+  Fixed bits are WARL: a write's value is `wnew` = written bits where `wmask`, read bits
+  elsewhere. `time` is illegal until there is a timer; `medeleg`/`mideleg` (no S-mode).
 
 ## Status and roadmap
 - **Phase 1 — done.** Single-cycle core: regfile, alu, decoder, memory, control, cpu.
@@ -327,9 +360,31 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
      a libgcc multiply ~180, a divide ~250; on the DE10-Lite (`make load PROG=cpi`) every
      line matches `make run PROG=cpi SYNC=1` exactly, except printing: 2,168 cycles a
      character = 10 bits of 217 cycles at 25 MHz / 115200 baud; bootloader bitstream with
-     CSRs: 3,837 LEs, 1,342 registers, Fmax 30.3 MHz slow corner, slack +7.0 ns); then traps (`mtvec`, `mepc`, `mcause`, `mret`):
-     today an illegal instruction, misaligned access or null-pointer write fails
-     silently. Defined on the single-cycle core first, as the reference for the rest.
+     CSRs: 3,837 LEs, 1,342 registers, Fmax 30.3 MHz slow corner, slack +7.0 ns); then traps (`mtvec`, `mepc`, `mcause`, `mret`),
+     defined on the single-cycle core first, as the reference for the rest.
+     **Traps in the RTL: done in sim** (see Design decisions): `control.v` decodes
+     `ecall`/`ebreak`/`mret` (`control_tb` 1,560 checks: every other vector runs with
+     rs2/rs1/rd all 0 and all 31; 17/17 mutants); `csr.v` trap CSRs + trap/mret ports
+     (`csr_tb` 4,212 checks, model with traps and mrets; 24/24); `cpu.v` (`tb/p_trap.S`:
+     every cause, a near miss next to each, a self-checking handler, 14 traps; in
+     `soc_tb` with `align_monitor`: no misaligned request on the bus; 18/20 mutants:
+     `mtval = target` for loads is equivalent, a `d_wstrb` gate was dead (the bus masks
+     strobes with valid) and removed, and the retire log now prints a store only with
+     `valid`). `p_csr`'s illegal section moved to `p_trap`. **On the board: done,
+     verified**: `sw/trap_demo.c` (first with GCC's `interrupt("machine")`, now the
+     runtime's frame handler; 14 traps + 5 near misses, each checked
+     against `auipc`-derived mepc/mtval) prints the same on all four RAMs in sim and on
+     the DE10-Lite (`make load PROG=trap_demo`); bootloader bitstream with traps:
+     4,164 LEs, 1,500 registers, Fmax 30.1 MHz slow corner, slack +6.8 ns at 25 MHz.
+     **C runtime traps: done, verified on the board** (see Design decisions):
+     `tb/c_trap.c` in `soc_tb` (the handler inverts every register in the frame and
+     moves sp, a nested ecall from inside the handler, frame contents, then an
+     unhandled trap: exit `BAD002` = passed); 16/16 mutants of `trap.S`/`crt0.S` (two
+     survived the first version: a handler that left a register alone, or sp, hid
+     a missing restore). It found that the stub must set `gp` itself. `sw/crash.c`
+     (no handler: the default report, exit `BAD004`). `trap_demo.c` uses the frame now.
+     All three print the same in sim and on the board (only addresses shift by the
+     load origin). Bootloader 1,212 bytes (was 1,088: mtvec + register zeroing).
   2. **Debugger:** a GDB stub in software (`ebreak` breakpoints planted in RAM, GDB's
      remote protocol over the UART). Try GDB's own software single-step first (the stub
      reports no step); else a hardware step bit, not an instruction decoder in C.

@@ -54,8 +54,11 @@ endmodule
 // reads those values before the edge's non-blocking updates land, so they still
 // belong to the instruction that is finishing.
 //
-// Taps the CPU's fetch and data ports, the u_rf write port and the u_csr write
-// (csr_we: a CSR really changes), never cpu.v's other internal signals.
+// Taps the CPU's fetch and data ports, the u_rf write port, the u_csr write
+// (csr_we: a CSR really changes) and u_csr's trap input, never cpu.v's other
+// internal signals. A trapping instruction has no effect of its own, so its
+// line shows only "trap mcause=... mtval=..." (mepc = its pc; the next line is
+// the handler's first instruction).
 // Watching the CPU's data port rather than the RAM's means stores to any target
 // (RAM, console, ...) show up in the log. A pipelined core retires at
 // writeback, not at fetch, so it will have to export its own retire signals
@@ -82,7 +85,9 @@ module retire_log #(parameter [8*16:1] NAME = "") (
     input wire        valid, ready,
     input wire        csr_we,           // a CSR is written on this edge
     input wire [11:0] csr_addr,
-    input wire [31:0] csr_wdata
+    input wire [31:0] csr_wdata,        // the value the CSR takes (csr.v's wnew)
+    input wire        trap,             // this instruction traps (csr.v's trap)
+    input wire [31:0] trap_cause, trap_val
 );
     reg [8*16:1] want;
     reg          on, halted;
@@ -118,7 +123,10 @@ module retire_log #(parameter [8*16:1] NAME = "") (
             if (csr_timed) $write(" csr[%03h] <- (cycles)", csr_addr);
             else           $write(" csr[%03h] <- %08h", csr_addr, csr_wdata);
         end
-        case (wstrb)
+        if (trap) $write(" trap mcause=%08h mtval=%08h", trap_cause, trap_val);
+        // a store happens only on a request (valid): the strobes mean nothing
+        // otherwise, e.g. on a misaligned store, which traps instead
+        case (valid ? wstrb : 4'b0000)
             4'b1111: $write(" mem32[%08h] <- %08h", base,     dwdata);
             4'b0011: $write(" mem16[%08h] <- %04h", base,     dwdata[15:0]);
             4'b1100: $write(" mem16[%08h] <- %04h", base + 2, dwdata[31:16]);

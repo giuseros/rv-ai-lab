@@ -71,7 +71,7 @@ CFLAGS := -march=rv32i_zicsr -mabi=ilp32 -O2 -ffreestanding -nostdlib -nostartfi
 # Code and data share one RAM with no protection, so its single segment really is
 # read-write-execute; the linker's warning about that is expected here.
 LDFLAGS := -Wl,--no-warn-rwx-segments
-RT     := sw/rt/crt0.S sw/rt/runtime.c
+RT     := sw/rt/crt0.S sw/rt/trap.S sw/rt/runtime.c
 define C_TO_HEX
 	$(RISCV)-gcc $(CFLAGS) -T sw/rt/link.ld $(LDFLAGS) $(LDSYMS) -o $(BUILD)/$*.elf $(RT) $< -lgcc
 	$(RISCV)-objcopy -O binary $(BUILD)/$*.elf $(BUILD)/$*.bin
@@ -87,7 +87,8 @@ $(BUILD)/%.hex: tb/%.c $(RT) sw/rt/soc.h sw/rt/link.ld | $(BUILD)
 # are linked to start there. It is built like any program (build/boot.hex, the
 # image for `make fpga ... PROG=boot`), except: its stack starts at LOAD_ORIGIN
 # (inside its own space, below anything it loads), it needs little of it, and it
-# links crt0 alone (runtime.c's printf would not fit).
+# links crt0 alone (runtime.c's printf would not fit; without trap.S its mtvec
+# stays 0, see crt0.S).
 LOAD_ORIGIN := 0x800
 $(BUILD)/boot.hex: RT     := sw/rt/crt0.S
 BOOT_LDSYMS := -Wl,--defsym=STACK_TOP=$(LOAD_ORIGIN) -Wl,--defsym=STACK_MIN=512 \

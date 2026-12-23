@@ -18,6 +18,11 @@
 `define OP_JALR   7'b1100111
 `define OP_SYSTEM 7'b1110011   // csrrw csrrs csrrc csrrwi csrrsi csrrci; ecall ebreak mret
 
+// ---- SYSTEM with funct3 000: instr[31:20] says which (rs1 and rd must be 0) ----
+`define F12_ECALL  12'h000     // environment call: trap, mcause 11 (from M-mode)
+`define F12_EBREAK 12'h001     // breakpoint: trap, mcause 3
+`define F12_MRET   12'h302     // return from a machine-mode trap: PC <- mepc
+
 // ---- instruction formats (the `fmt` output of the decoder) ----
 // These say how to build the immediate; they are not part of the ISA encoding.
 `define FMT_R     3'd0    // no immediate

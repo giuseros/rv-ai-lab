@@ -16,6 +16,11 @@ import subprocess
 import sys
 
 
+# mcause exception codes (rtl/csr_defs.vh)
+CAUSES = {0: "misaligned jump", 2: "illegal instruction", 3: "breakpoint",
+          4: "misaligned load", 6: "misaligned store", 11: "ecall"}
+
+
 def disassembly(elf):
     """Map pc -> 'mnemonic operands' using objdump."""
     out = subprocess.run(
@@ -58,6 +63,9 @@ def main():
         m = re.fullmatch(r"mem8\[10000000\] <- ([0-9a-f]{2})", effect)
         if m:
             effect += "   console " + repr(chr(int(m.group(1), 16)))
+        m = re.fullmatch(r"trap mcause=([0-9a-f]{8}) mtval=[0-9a-f]{8}", effect)
+        if m:
+            effect += "   " + CAUSES.get(int(m.group(1), 16), "?")
         text = dis.get(int(pc, 16), "?")
         print(f"{n:>4}  {pc}  {instr}  {text:26}  {effect}")
 

@@ -52,7 +52,9 @@ module run_tb;
         .daddr(dut.u_cpu.d_addr), .dwdata(dut.u_cpu.d_wdata), .wstrb(dut.u_cpu.d_wstrb),
         .valid(dut.u_cpu.d_valid), .ready(dut.u_cpu.d_ready),
         .csr_we(dut.u_cpu.u_csr.we && !dut.u_cpu.u_csr.illegal && !rst),
-        .csr_addr(dut.u_cpu.u_csr.addr), .csr_wdata(dut.u_cpu.u_csr.wdata));
+        .csr_addr(dut.u_cpu.u_csr.addr), .csr_wdata(dut.u_cpu.u_csr.wnew),
+        .trap(dut.u_cpu.u_csr.trap), .trap_cause(dut.u_cpu.u_csr.trap_cause),
+        .trap_val(dut.u_cpu.u_csr.trap_val));
 
     initial clk = 0;
     always #5 clk = ~clk;

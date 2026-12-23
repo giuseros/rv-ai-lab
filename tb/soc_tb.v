@@ -96,9 +96,20 @@
     chk(C.u_cpu.u_rf.regs[22], 32'd1,         {T, "csr x22 cycleh = mcycleh"}); \
     chk(C.u_cpu.u_rf.regs[25], 32'hFFFFFFFF,  {T, "csr x25 minstret write beat the count"}); \
     chk(C.u_cpu.u_rf.regs[26], 32'h00000078,  {T, "csr x26 minstret carried into minstreth"}); \
-    chk(C.u_cpu.u_rf.regs[28], 32'd4,         {T, "csr x28 instret after the wrap"}); \
-    chk(C.u_cpu.u_rf.regs[27], 32'h5A5A5A5A,  {T, "csr x27 illegal accesses wrote nothing"}); \
-    chk(C.u_cpu.u_rf.regs[31], 32'd1,         {T, "csr x31 illegal instructions not counted"});
+    chk(C.u_cpu.u_rf.regs[28], 32'd4,         {T, "csr x28 instret after the wrap"});
+
+// p_trap: the program checks each trap itself and counts mismatches in x27;
+// x28 counts traps. S is its console sink (nothing may print), A its
+// align_monitor (no misaligned request may reach the bus).
+`define CHECK_TRAP(C, S, A, T) \
+    chk(C.u_cpu.i_data, 32'h0000006F, {T, "trap reached its final loop"}); \
+    chk(C.u_cpu.u_rf.regs[27], 32'd0,        {T, "trap x27 mismatches in the program"}); \
+    chk(C.u_cpu.u_rf.regs[28], 32'd14,       {T, "trap x28 traps taken"}); \
+    chk(C.u_cpu.u_rf.regs[5],  32'h5A5A5A5A, {T, "trap x5  trapping loads/CSRs wrote no rd"}); \
+    chk(C.u_cpu.u_rf.regs[10], 32'h5A5A5A5A, {T, "trap x10 misaligned jal wrote no link"}); \
+    chk(C.u_cpu.u_rf.regs[11], 32'h0000600D, {T, "trap x11 jalr to target+1 got there"}); \
+    chk(S.count,               32'd0,        {T, "trap misaligned console store printed nothing"}); \
+    chk(A.bad,                 32'd0,        {T, "trap no misaligned request on the bus"});
 
 // 0x1000_0000 and 0x1000_0004 alias RAM words 0 and 1 (partial decode), so a
 // bus that leaked console stores into the RAM would overwrite the program there.
@@ -131,6 +142,13 @@
     chk(S.exited,       32'd1,        {T, NAME, " wrote the exit register"}); \
     chk(S.code,         32'd0,        {T, NAME, " exit code (failures)"});
 
+// c_trap checks the runtime's trap path itself and, if all is well, ends in a
+// trap it does not handle: the default report exits 0xBAD000 + mcause 2.
+`define CHECK_CTRAP(C, S, T) \
+    chk(C.u_cpu.i_data, 32'h0000006F, {T, "c_trap reached its final loop"}); \
+    chk(S.exited,       32'd1,        {T, "c_trap wrote the exit register"}); \
+    chk(S.code,         32'h00BAD002, {T, "c_trap exit code (BAD002 = all passed)"});
+
 // c_rx reads its serial line: the typist must have typed its whole script
 // (the program checks what it received and exits with its failure count).
 `define CHECK_RX(C, S, Y, T) \
@@ -138,8 +156,9 @@
     chk(Y.typed, 32'd5, {T, "c_rx typist typed all 5 items"});
 
 // ---- retire log for one SoC: `TRACE(log name, instance name, soc instance) ----
-// It taps the CPU's ports, the register file's write port and the CSR write
-// (a CSR instruction that is legal and changes the CSR), by hierarchical name.
+// It taps the CPU's ports, the register file's write port, the CSR write (a
+// CSR instruction that is legal and changes the CSR) and the trap, by
+// hierarchical name.
 `define TRACE(N, T, C) \
     retire_log #(.NAME(N)) T (.clk(clk), .rst(rst), \
         .pc(C.u_cpu.i_addr), .instr(C.u_cpu.i_data), \
@@ -147,7 +166,9 @@
         .daddr(C.u_cpu.d_addr), .dwdata(C.u_cpu.d_wdata), .wstrb(C.u_cpu.d_wstrb), \
         .valid(C.u_cpu.d_valid), .ready(C.u_cpu.d_ready), \
         .csr_we(C.u_cpu.u_csr.we && !C.u_cpu.u_csr.illegal && !rst), \
-        .csr_addr(C.u_cpu.u_csr.addr), .csr_wdata(C.u_cpu.u_csr.wdata));
+        .csr_addr(C.u_cpu.u_csr.addr), .csr_wdata(C.u_cpu.u_csr.wnew), \
+        .trap(C.u_cpu.u_csr.trap), .trap_cause(C.u_cpu.u_csr.trap_cause), \
+        .trap_val(C.u_cpu.u_csr.trap_val));
 
 // rx_typist -- the user at the other end of c_rx's serial line (tb/c_rx.c has
 // the script). It watches what the program prints, and at each prompt (a '>'
@@ -173,6 +194,26 @@ module rx_typist #(parameter BAUD = 25_000_000) (
         wait (prompts == 4); #3; u.send_text("ABCDEFGHIJKLMNOPQ");  typed = 4;
         wait (prompts == 5); #3; u.send("x", 1'b0);                 typed = 5;   // stop bit 0
     end
+endmodule
+
+// align_monitor -- counts bus requests with a misaligned address: a halfword
+// load/store at an odd address, a word one not at a multiple of 4. The CPU
+// must trap on those instead, with d_valid low. A leaked load is otherwise
+// invisible (it reads without side effects here), so this watches the port.
+// The access size is the instruction's funct3[1:0] (i_data[13:12]).
+module align_monitor (
+    input wire        clk, rst,
+    input wire [31:0] instr,
+    input wire        valid,
+    input wire [31:0] addr
+);
+    integer bad = 0;
+    wire [1:0] size = instr[13:12];
+    always @(posedge clk)
+        if (!rst && valid && (((size == 2'd1) && addr[0]) || ((size == 2'd2) && (addr[1:0] != 2'b00)))) begin
+            bad = bad + 1;
+            $display("align_monitor %m: request at %08h, instruction %08h", addr, instr);
+        end
 endmodule
 
 module soc_tb;
@@ -419,6 +460,57 @@ module soc_tb;
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(), .char_data(), .exit_valid(), .exit_code());
 
+    // p_trap: every trap cause, at every latency and on the clocked RAM
+    // (4 KiB: its checks are long, 1.4 KiB of code)
+    wire        c_trap_cv, c_trap_ev;
+    wire [7:0]  c_trap_ch;
+    wire [31:0] c_trap_code;
+    soc #(.WORDS(1024), .HEXFILE("build/p_trap.hex"), .RAM_LATENCY(0)) c_trap (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(c_trap_cv), .char_data(c_trap_ch),
+        .exit_valid(c_trap_ev), .exit_code(c_trap_code));
+    console_sink #(.ECHO(0)) s_c_trap (.clk(clk), .rst(rst),
+        .char_valid(c_trap_cv), .char_data(c_trap_ch),
+        .exit_valid(c_trap_ev), .exit_code(c_trap_code));
+    align_monitor a_c_trap (.clk(clk), .rst(rst), .instr(c_trap.u_cpu.i_data),
+        .valid(c_trap.u_cpu.d_valid), .addr(c_trap.u_cpu.d_addr));
+    wire        l1_trap_cv, l1_trap_ev;
+    wire [7:0]  l1_trap_ch;
+    wire [31:0] l1_trap_code;
+    soc #(.WORDS(1024), .HEXFILE("build/p_trap.hex"), .RAM_LATENCY(1)) l1_trap (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(l1_trap_cv), .char_data(l1_trap_ch),
+        .exit_valid(l1_trap_ev), .exit_code(l1_trap_code));
+    console_sink #(.ECHO(0)) s_l1_trap (.clk(clk), .rst(rst),
+        .char_valid(l1_trap_cv), .char_data(l1_trap_ch),
+        .exit_valid(l1_trap_ev), .exit_code(l1_trap_code));
+    align_monitor a_l1_trap (.clk(clk), .rst(rst), .instr(l1_trap.u_cpu.i_data),
+        .valid(l1_trap.u_cpu.d_valid), .addr(l1_trap.u_cpu.d_addr));
+    wire        l3_trap_cv, l3_trap_ev;
+    wire [7:0]  l3_trap_ch;
+    wire [31:0] l3_trap_code;
+    soc #(.WORDS(1024), .HEXFILE("build/p_trap.hex"), .RAM_LATENCY(3)) l3_trap (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(l3_trap_cv), .char_data(l3_trap_ch),
+        .exit_valid(l3_trap_ev), .exit_code(l3_trap_code));
+    console_sink #(.ECHO(0)) s_l3_trap (.clk(clk), .rst(rst),
+        .char_valid(l3_trap_cv), .char_data(l3_trap_ch),
+        .exit_valid(l3_trap_ev), .exit_code(l3_trap_code));
+    align_monitor a_l3_trap (.clk(clk), .rst(rst), .instr(l3_trap.u_cpu.i_data),
+        .valid(l3_trap.u_cpu.d_valid), .addr(l3_trap.u_cpu.d_addr));
+    wire        sr_trap_cv, sr_trap_ev;
+    wire [7:0]  sr_trap_ch;
+    wire [31:0] sr_trap_code;
+    soc #(.WORDS(1024), .HEXFILE("build/p_trap.hex"), .SYNC_RAM(1)) sr_trap (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(sr_trap_cv), .char_data(sr_trap_ch),
+        .exit_valid(sr_trap_ev), .exit_code(sr_trap_code));
+    console_sink #(.ECHO(0)) s_sr_trap (.clk(clk), .rst(rst),
+        .char_valid(sr_trap_cv), .char_data(sr_trap_ch),
+        .exit_valid(sr_trap_ev), .exit_code(sr_trap_code));
+    align_monitor a_sr_trap (.clk(clk), .rst(rst), .instr(sr_trap.u_cpu.i_data),
+        .valid(sr_trap.u_cpu.d_valid), .addr(sr_trap.u_cpu.d_addr));
+
     // c_counters: the soc.h counter helpers, from C (64-bit reads across a carry)
     wire        c_ct_cv, c_ct_ev;
     wire [7:0]  c_ct_ch;
@@ -473,12 +565,67 @@ module soc_tb;
         .char_valid(sr_ct_cv), .char_data(sr_ct_ch),
         .exit_valid(sr_ct_ev), .exit_code(sr_ct_code));
 
+    // c_trap: the runtime's trap path (trap.S frame, C handler, nesting, default report)
+    wire        c_rt_cv, c_rt_ev;
+    wire [7:0]  c_rt_ch;
+    wire [31:0] c_rt_code;
+    wire        c_rt_tx;
+    soc #(.WORDS(4096), .HEXFILE("build/c_trap.hex"), .RAM_LATENCY(0), .IO_LATENCY(0),
+          .RAM_FILL(32'hDEAD_BEEF)) c_rt (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(c_rt_cv), .char_data(c_rt_ch),
+        .exit_valid(c_rt_ev), .exit_code(c_rt_code), .serial_tx(c_rt_tx));
+    uart_monitor #(.BAUD(SERIAL_BAUD)) m_c_rt (.line(c_rt_tx));
+    console_sink #(.ECHO(0)) s_c_rt (.clk(clk), .rst(rst),
+        .char_valid(c_rt_cv), .char_data(c_rt_ch),
+        .exit_valid(c_rt_ev), .exit_code(c_rt_code));
+    wire        l1_rt_cv, l1_rt_ev;
+    wire [7:0]  l1_rt_ch;
+    wire [31:0] l1_rt_code;
+    wire        l1_rt_tx;
+    soc #(.WORDS(4096), .HEXFILE("build/c_trap.hex"), .RAM_LATENCY(1), .IO_LATENCY(1),
+          .RAM_FILL(32'hDEAD_BEEF)) l1_rt (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(l1_rt_cv), .char_data(l1_rt_ch),
+        .exit_valid(l1_rt_ev), .exit_code(l1_rt_code), .serial_tx(l1_rt_tx));
+    uart_monitor #(.BAUD(SERIAL_BAUD)) m_l1_rt (.line(l1_rt_tx));
+    console_sink #(.ECHO(0)) s_l1_rt (.clk(clk), .rst(rst),
+        .char_valid(l1_rt_cv), .char_data(l1_rt_ch),
+        .exit_valid(l1_rt_ev), .exit_code(l1_rt_code));
+    wire        l3_rt_cv, l3_rt_ev;
+    wire [7:0]  l3_rt_ch;
+    wire [31:0] l3_rt_code;
+    wire        l3_rt_tx;
+    soc #(.WORDS(4096), .HEXFILE("build/c_trap.hex"), .RAM_LATENCY(3), .IO_LATENCY(3),
+          .RAM_FILL(32'hDEAD_BEEF)) l3_rt (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(l3_rt_cv), .char_data(l3_rt_ch),
+        .exit_valid(l3_rt_ev), .exit_code(l3_rt_code), .serial_tx(l3_rt_tx));
+    uart_monitor #(.BAUD(SERIAL_BAUD)) m_l3_rt (.line(l3_rt_tx));
+    console_sink #(.ECHO(0)) s_l3_rt (.clk(clk), .rst(rst),
+        .char_valid(l3_rt_cv), .char_data(l3_rt_ch),
+        .exit_valid(l3_rt_ev), .exit_code(l3_rt_code));
+    wire        sr_rt_cv, sr_rt_ev;
+    wire [7:0]  sr_rt_ch;
+    wire [31:0] sr_rt_code;
+    wire        sr_rt_tx;
+    soc #(.WORDS(4096), .HEXFILE("build/c_trap.hex"), .SYNC_RAM(1),
+          .RAM_FILL(32'hDEAD_BEEF)) sr_rt (
+        .clk(clk), .rst(rst), .serial_rx(1'b1),
+        .char_valid(sr_rt_cv), .char_data(sr_rt_ch),
+        .exit_valid(sr_rt_ev), .exit_code(sr_rt_code), .serial_tx(sr_rt_tx));
+    uart_monitor #(.BAUD(SERIAL_BAUD)) m_sr_rt (.line(sr_rt_tx));
+    console_sink #(.ECHO(0)) s_sr_rt (.clk(clk), .rst(rst),
+        .char_valid(sr_rt_cv), .char_data(sr_rt_ch),
+        .exit_valid(sr_rt_ev), .exit_code(sr_rt_code));
+
     // ---- bytes each serial line had delivered when its program exited ----
     integer c_hello_rx_at_exit = -1, l1_hello_rx_at_exit = -1, l3_hello_rx_at_exit = -1;
     integer c_cb_rx_at_exit    = -1, l1_cb_rx_at_exit    = -1, l3_cb_rx_at_exit    = -1;
     integer sr_hello_rx_at_exit = -1, sr_cb_rx_at_exit = -1;
     integer c_rx_rx_at_exit = -1, l1_rx_rx_at_exit = -1, l3_rx_rx_at_exit = -1, sr_rx_rx_at_exit = -1;
     integer c_ct_rx_at_exit = -1, l1_ct_rx_at_exit = -1, l3_ct_rx_at_exit = -1, sr_ct_rx_at_exit = -1;
+    integer c_rt_rx_at_exit = -1, l1_rt_rx_at_exit = -1, l3_rt_rx_at_exit = -1, sr_rt_rx_at_exit = -1;
     always @(posedge clk) begin
         if (c_hello_ev)  c_hello_rx_at_exit  = m_c_hello.count;
         if (l1_hello_ev) l1_hello_rx_at_exit = m_l1_hello.count;
@@ -496,6 +643,10 @@ module soc_tb;
         if (l1_ct_ev)   l1_ct_rx_at_exit   = m_l1_ct.count;
         if (l3_ct_ev)   l3_ct_rx_at_exit   = m_l3_ct.count;
         if (sr_ct_ev)   sr_ct_rx_at_exit   = m_sr_ct.count;
+        if (c_rt_ev)    c_rt_rx_at_exit     = m_c_rt.count;
+        if (l1_rt_ev)   l1_rt_rx_at_exit    = m_l1_rt.count;
+        if (l3_rt_ev)   l3_rt_rx_at_exit    = m_l3_rt.count;
+        if (sr_rt_ev)   sr_rt_rx_at_exit    = m_sr_rt.count;
     end
 
     // ---- waveform probes for the c_mem walkthrough (tb/soc.gtkw) ----
@@ -553,6 +704,10 @@ module soc_tb;
     `TRACE("p_csr@1", t_l1_csr, l1_csr)
     `TRACE("p_csr@3", t_l3_csr, l3_csr)
     `TRACE("p_csr@sync", t_sr_csr, sr_csr)
+    `TRACE("p_trap", t_c_trap, c_trap)
+    `TRACE("p_trap@1", t_l1_trap, l1_trap)
+    `TRACE("p_trap@3", t_l3_trap, l3_trap)
+    `TRACE("p_trap@sync", t_sr_trap, sr_trap)
     `TRACE("p_hello@sync", t_sr_hello, sr_hello)
     `TRACE("c_basics@sync", t_sr_cb, sr_cb)
     `TRACE("c_rx@sync", t_sr_rx, sr_rx)
@@ -561,6 +716,10 @@ module soc_tb;
     `TRACE("c_counters@1", t_l1_ct, l1_ct)
     `TRACE("c_counters@3", t_l3_ct, l3_ct)
     `TRACE("c_counters@sync", t_sr_ct, sr_ct)
+    `TRACE("c_trap", t_c_rt, c_rt)
+    `TRACE("c_trap@1", t_l1_rt, l1_rt)
+    `TRACE("c_trap@3", t_l3_rt, l3_rt)
+    `TRACE("c_trap@sync", t_sr_rt, sr_rt)
 
     // Every SoC has reached its final `jal x0, 0` (=== so X counts as not yet).
     wire all_done =
@@ -596,10 +755,18 @@ module soc_tb;
         (l1_csr.u_cpu.i_data === 32'h0000006F) &&
         (l3_csr.u_cpu.i_data === 32'h0000006F) &&
         (sr_csr.u_cpu.i_data === 32'h0000006F) &&
+        (c_trap.u_cpu.i_data === 32'h0000006F) &&
+        (l1_trap.u_cpu.i_data === 32'h0000006F) &&
+        (l3_trap.u_cpu.i_data === 32'h0000006F) &&
+        (sr_trap.u_cpu.i_data === 32'h0000006F) &&
         (c_ct.u_cpu.i_data === 32'h0000006F) &&
         (l1_ct.u_cpu.i_data === 32'h0000006F) &&
         (l3_ct.u_cpu.i_data === 32'h0000006F) &&
-        (sr_ct.u_cpu.i_data === 32'h0000006F);
+        (sr_ct.u_cpu.i_data === 32'h0000006F) &&
+        (c_rt.u_cpu.i_data === 32'h0000006F) &&
+        (l1_rt.u_cpu.i_data === 32'h0000006F) &&
+        (l3_rt.u_cpu.i_data === 32'h0000006F) &&
+        (sr_rt.u_cpu.i_data === 32'h0000006F);
 
     initial clk = 0;
     always #5 clk = ~clk;
@@ -665,8 +832,11 @@ module soc_tb;
         `CHECK_RX(c_rx, s_c_rx, y_c_rx, "L0 ")
         `CHECK_SERIAL(m_c_rx, s_c_rx, c_rx_rx_at_exit, "L0 ", "c_rx")
         `CHECK_CSR(c_csr, "L0 ")
+        `CHECK_TRAP(c_trap, s_c_trap, a_c_trap, "L0 ")
         `CHECK_C(c_ct, s_c_ct, "L0 ", "c_counters")
         `CHECK_SERIAL(m_c_ct, s_c_ct, c_ct_rx_at_exit, "L0 ", "c_counters")
+        `CHECK_CTRAP(c_rt, s_c_rt, "L0 ")
+        `CHECK_SERIAL(m_c_rt, s_c_rt, c_rt_rx_at_exit, "L0 ", "c_trap")
         $display("--- RAM latency 1 -------------------------------------------");
         `CHECK_ARITH(l1_arith, "L1 ")
         `CHECK_MEM(l1_mem, "L1 ")
@@ -679,8 +849,11 @@ module soc_tb;
         `CHECK_RX(l1_rx, s_l1_rx, y_l1_rx, "L1 ")
         `CHECK_SERIAL(m_l1_rx, s_l1_rx, l1_rx_rx_at_exit, "L1 ", "c_rx")
         `CHECK_CSR(l1_csr, "L1 ")
+        `CHECK_TRAP(l1_trap, s_l1_trap, a_l1_trap, "L1 ")
         `CHECK_C(l1_ct, s_l1_ct, "L1 ", "c_counters")
         `CHECK_SERIAL(m_l1_ct, s_l1_ct, l1_ct_rx_at_exit, "L1 ", "c_counters")
+        `CHECK_CTRAP(l1_rt, s_l1_rt, "L1 ")
+        `CHECK_SERIAL(m_l1_rt, s_l1_rt, l1_rt_rx_at_exit, "L1 ", "c_trap")
         $display("--- RAM latency 3 -------------------------------------------");
         `CHECK_ARITH(l3_arith, "L3 ")
         `CHECK_MEM(l3_mem, "L3 ")
@@ -693,8 +866,11 @@ module soc_tb;
         `CHECK_RX(l3_rx, s_l3_rx, y_l3_rx, "L3 ")
         `CHECK_SERIAL(m_l3_rx, s_l3_rx, l3_rx_rx_at_exit, "L3 ", "c_rx")
         `CHECK_CSR(l3_csr, "L3 ")
+        `CHECK_TRAP(l3_trap, s_l3_trap, a_l3_trap, "L3 ")
         `CHECK_C(l3_ct, s_l3_ct, "L3 ", "c_counters")
         `CHECK_SERIAL(m_l3_ct, s_l3_ct, l3_ct_rx_at_exit, "L3 ", "c_counters")
+        `CHECK_CTRAP(l3_rt, s_l3_rt, "L3 ")
+        `CHECK_SERIAL(m_l3_rt, s_l3_rt, l3_rt_rx_at_exit, "L3 ", "c_trap")
         $display("--- clocked RAM (ram_sync) -----------------------------------");
         `CHECK_ARITH(sr_arith, "SR ")
         `CHECK_MEM(sr_mem, "SR ")
@@ -707,8 +883,11 @@ module soc_tb;
         `CHECK_RX(sr_rx, s_sr_rx, y_sr_rx, "SR ")
         `CHECK_SERIAL(m_sr_rx, s_sr_rx, sr_rx_rx_at_exit, "SR ", "c_rx")
         `CHECK_CSR(sr_csr, "SR ")
+        `CHECK_TRAP(sr_trap, s_sr_trap, a_sr_trap, "SR ")
         `CHECK_C(sr_ct, s_sr_ct, "SR ", "c_counters")
         `CHECK_SERIAL(m_sr_ct, s_sr_ct, sr_ct_rx_at_exit, "SR ", "c_counters")
+        `CHECK_CTRAP(sr_rt, s_sr_rt, "SR ")
+        `CHECK_SERIAL(m_sr_rt, s_sr_rt, sr_rt_rx_at_exit, "SR ", "c_trap")
 
         $display("--------------------------------------------------");
         if (errors == 0) $display("SOC: ALL TESTS PASSED (%0d checks)", checks);

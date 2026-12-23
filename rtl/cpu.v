@@ -30,10 +30,25 @@
 // the same request on the bus, which is exactly what the handshake requires.
 //
 // CSRs (csr.v, instance u_csr): csrrw/csrrs/csrrc(i) read a CSR into rd and
-// write it back changed, in the same cycle. An instruction is ILLEGAL if the
-// control unit does not know it, or csr.v rejects the CSR access; then it has
-// no effect at all (no register write, no store, no CSR write) and is not
-// counted as retired.
+// write it back changed, in the same cycle.
+//
+// Traps (exceptions; no interrupts yet). An instruction TRAPS when it is
+//   illegal                  unknown to the control unit, or a CSR access csr.v
+//                            refuses               mcause 2, mtval = its bits
+//   ebreak                                         mcause 3, mtval = its PC
+//   ecall                                          mcause 11, mtval = 0
+//   a misaligned jump        a taken jump or branch to an address that is not
+//                            a multiple of 4       mcause 0, mtval = the target
+//   a misaligned load/store  a halfword at an odd address, a word at one that
+//                            is not a multiple of 4: mcause 4 (load) or 6
+//                            (store), mtval = the address
+// A trapping instruction has no effect at all: no register write, no store
+// (and no bus request: d_valid stays 0, so no device sees it), no CSR write,
+// and it is not counted as retired. Instead, on the same edge, csr.v records
+// mepc = its PC, mcause, mtval (and MPIE <- MIE, MIE <- 0), and the PC goes to
+// mtvec. mret goes back: PC <- mepc (csr.v: MIE <- MPIE). A handler that wants
+// to continue after the trapping instruction adds 4 to mepc first.
+// None of these ever waits for the bus, so a trap never coincides with a stall.
 //
 // tb/soc_tb.v reaches into the register file, so it must stay named u_rf; the
 // retire log taps u_csr.
@@ -90,7 +105,7 @@ module cpu (
     wire [31:0] rd1, rd2, wd, load_data;
     wire [2:0] fmt;
     wire reg_write, jalr, branch, load_unsigned, mem_read, mem_write, illegal, zero, alu_b_src, jump, we;
-    wire csr, csr_illegal;
+    wire csr, csr_illegal, ecall, ebreak, mret;
     wire [31:0] csr_rdata;
     wire taken, lt, ltu, eq;
 
@@ -107,6 +122,9 @@ module cpu (
         .opcode        (opcode        ),
         .funct3        (funct3        ),
         .funct7        (funct7        ),
+        .rs2           (rs2           ),
+        .rs1           (rs1           ),
+        .rd            (rd            ),
         .reg_write     (reg_write     ),
         .alu_a_src     (alu_a_src     ),
         .alu_b_src     (alu_b_src     ),
@@ -120,6 +138,9 @@ module cpu (
         .jump          (jump          ),
         .jalr          (jalr          ),
         .csr           (csr           ),
+        .ecall         (ecall         ),
+        .ebreak        (ebreak        ),
+        .mret          (mret          ),
         .illegal       (illegal       )
     );
 
@@ -157,12 +178,37 @@ module cpu (
                (result_src == `RES_PC4) ? PC + 32'd4 :
                                           csr_rdata;        // `RES_CSR
 
+   // ---- traps (see the header) ----
+   // Where a taken jump or branch goes. jalr clears bit 0 (the spec), so only
+   // bit 1 can make a target misaligned.
+   wire        redirect = jalr || jump || (branch && taken);
+   wire [31:0] target   = jalr ? ((rd1 + imm) & ~32'd1) : y;
+   wire        mis_fetch = redirect && target[1];
+   wire        mis_mem   = (mem_read || mem_write) &&
+                           (((mem_size == `SZ_H) && y[0]) ||
+                            ((mem_size == `SZ_W) && (y[1:0] != 2'b00)));
    // An instruction nobody can execute: unknown to the control unit, or a CSR
-   // access csr.v refuses. It changes nothing.
-   wire bad = illegal || csr_illegal;
+   // access csr.v refuses.
+   wire        bad  = illegal || csr_illegal;
+   wire        trap = !rst && (bad || ecall || ebreak || mis_fetch || mis_mem);
+   // At most one cause is true for any instruction (an illegal one does nothing
+   // else, ecall/ebreak access no memory and jump nowhere, and a jump is not a
+   // load or store), so the order below is not a priority.
+   wire [31:0] trap_cause = bad       ? `CAUSE_ILLEGAL :
+                            ecall     ? `CAUSE_ECALL_M :
+                            ebreak    ? `CAUSE_BREAKPOINT :
+                            mis_fetch ? `CAUSE_INSTR_MISALIGNED :
+                            mem_read  ? `CAUSE_LOAD_MISALIGNED :
+                                        `CAUSE_STORE_MISALIGNED;
+   wire [31:0] trap_val   = bad       ? instr :
+                            ecall     ? 32'd0 :
+                            ebreak    ? PC :
+                            mis_fetch ? target :
+                                        y;              // the load/store address
+   wire [31:0] tvec, epc;
 
-   // It completes this cycle: counted by minstret.
-   wire retire = !rst && !stall && !bad;
+   // It completes this cycle: counted by minstret. (mret does; a trap doesn't.)
+   wire retire = !rst && !stall && !trap;
 
    // The CSR source: register rs1 for csrrw/csrrs/csrrc, or for the immediate
    // forms (funct3[2] = 1) the rs1 FIELD itself, a 5-bit number zero-extended.
@@ -176,8 +222,16 @@ module cpu (
        .src     (funct3[2] ? {27'd0, rs1} : rd1),
        .src_x0  (rs1 == 5'd0),
        .retire  (retire),
+       .trap       (trap),
+       .trap_cause (trap_cause),
+       .trap_pc    (PC),
+       .trap_val   (trap_val),
+       .mret       (mret),
        .rdata   (csr_rdata),
-       .illegal (csr_illegal)
+       .illegal (csr_illegal),
+       .wnew    (),                 // the retire log reads it hierarchically
+       .tvec    (tvec),
+       .epc     (epc)
    );
 
    // comparator logic
@@ -189,7 +243,10 @@ module cpu (
    // next_pc logic
    wire [1:0] idx_B;
    wire idx_H;
-   assign next_pc = (jalr) ? ((rd1 + imm) & ~32'd1) : (jump || (branch && taken)) ? y : PC + 32'd4;    
+   assign next_pc = trap     ? tvec :
+                    mret     ? epc :
+                    redirect ? target :
+                               PC + 32'd4;
    assign idx_B = y[1:0];
    assign idx_H = y[1];
    wire [7:0]  ld_byte = d_rdata[idx_B*8  +: 8];
@@ -199,17 +256,21 @@ module cpu (
                       (mem_size == `SZ_H) ? ((load_unsigned) ? {16'd0, ld_half} : {{16{ld_half[15]}}, ld_half}) :
                       d_rdata;
 
+   // d_wstrb means something only while d_valid (the bus masks it with each
+   // target's valid), so a misaligned store needs no gate here: d_valid is 0.
    assign d_wstrb = (mem_write && !rst) ? ((mem_size == `SZ_B) ? (4'b0001 << y[1:0]) : (mem_size == `SZ_H) ? (4'b0011 << y[1:0]) : 4'b1111) : 4'b0000;
    assign d_addr  = y;
    // no register write while stalled: a load's data is not there yet
-   assign we = reg_write && !bad && !rst && !stall;
+   assign we = reg_write && !trap && !rst && !stall;
    // Store data: replicate the byte/half into every lane, so whichever lane
    // d_wstrb selects already holds the right data (sb to 0x...1 writes lane 1,
    // which must contain rd2[7:0], not rd2[15:8]).
    assign d_wdata = (mem_size == `SZ_B) ? {4{rd2[7:0]}}  :
                     (mem_size == `SZ_H) ? {2{rd2[15:0]}} :
                                           rd2;
-   // a request only for real loads and stores
-   assign d_valid = (mem_read || mem_write) && !rst;
+   // A request only for real loads and stores, and not for a misaligned one:
+   // it traps instead. (The other causes are never loads or stores: an
+   // illegal instruction has mem_read = mem_write = 0.)
+   assign d_valid = (mem_read || mem_write) && !rst && !mis_mem;
 
 endmodule

@@ -111,6 +111,39 @@ static inline uint64_t rdinstret64(void)
     return ((uint64_t)hi << 32) | lo;
 }
 
+// ---- traps (sw/rt/trap.S, runtime.c) ----
+// crt0 points mtvec at trap_entry, which saves every register of the program
+// into a frame on its stack and calls trap_handler(frame). When the handler
+// returns, every register is loaded back from the frame, then mret: so the
+// handler changes the program's registers by changing f->x[], and where it
+// resumes by changing f->pc. pc points AT the trapping instruction; to carry
+// on after it, add 4 (to retry it, change nothing).
+//
+// The runtime's own trap_handler is weak: a program that defines one replaces
+// it. The default calls trap_report(): print the trap, exit 0xBAD000 + mcause
+// (it shows as BAD0xx on the board's displays).
+struct trap_frame {
+    uint32_t x[32];     // x[n] = register n (x[10] = a0, ...), x[0] = 0, x[2] = sp
+    uint32_t pc;        // mepc: where the program continues (written back)
+    uint32_t cause;     // mcause, what happened (TRAP_*)
+    uint32_t tval;      // mtval: the bad address, the instruction, or 0
+    uint32_t status;    // mstatus as it was in the trap (written back)
+};
+_Static_assert(sizeof(struct trap_frame) == 144, "trap.S's FRAME");
+
+#define TRAP_INSTR_MISALIGNED  0u   // a jump/branch to an address with bit 1 set
+#define TRAP_ILLEGAL           2u   // tval = the instruction
+#define TRAP_BREAKPOINT        3u   // ebreak; tval = its address
+#define TRAP_LOAD_MISALIGNED   4u   // tval = the address
+#define TRAP_STORE_MISALIGNED  6u   // tval = the address
+#define TRAP_ECALL             11u  // ecall (from M-mode, the only mode); tval = 0
+#define TRAP_EXIT_BASE         0xBAD000u
+
+void trap_entry(void);                              // trap.S: what mtvec holds
+void trap_handler(struct trap_frame *f);            // called on every trap
+__attribute__((noreturn)) void trap_report(const struct trap_frame *f);
+const char *trap_cause_name(uint32_t cause);        // "illegal instruction", ...
+
 // sw/rt/runtime.c
 // printf supports %d %i %u %x %X %c %s %p %%, '-' and '0' flags, a width, and
 // l/ll (ll = 64-bit). No precision, no floating point. The format attribute

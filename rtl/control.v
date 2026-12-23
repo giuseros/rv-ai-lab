@@ -23,7 +23,7 @@
 //   store    ALU computes rs1 + imm   -> the effective address
 //
 // So alu_a_src / alu_b_src / alu_op are DEFINED for every instruction. There
-// are no don't-cares in this module, and the testbench checks all thirteen
+// are no don't-cares in this module, and the testbench checks every one of the
 // outputs on every vector. (CSR instructions use no address and leave the ALU
 // on its defaults: rs1 + rs2, a result nobody reads.) Note this means branches do NOT use the
 // ALU to compare — cpu.v gets a separate comparator, which is why `branch` is
@@ -70,6 +70,9 @@ module control (
     input  wire [6:0] opcode,
     input  wire [2:0] funct3,
     input  wire [6:0] funct7,
+    input  wire [4:0] rs2,            // these three only matter for SYSTEM with
+    input  wire [4:0] rs1,            //   funct3 000: {funct7, rs2} = instr[31:20]
+    input  wire [4:0] rd,             //   says ecall/ebreak/mret, rs1 and rd must be 0
 
     output reg        reg_write,      // 1 = write rd at the end of the cycle
     output reg  [1:0] alu_a_src,      // `A_RS1 / `A_PC / `A_ZERO
@@ -84,6 +87,9 @@ module control (
     output reg        jump,           // 1 = jal
     output reg        jalr,           // 1 = jalr
     output reg        csr,            // 1 = csrrw/csrrs/csrrc(i): csr.v reads/writes
+    output reg        ecall,          // 1 = ecall  (cpu.v traps, mcause 11)
+    output reg        ebreak,         // 1 = ebreak (cpu.v traps, mcause 3)
+    output reg        mret,           // 1 = mret   (cpu.v: PC <- mepc)
     output reg        illegal         // 1 = unrecognised opcode or funct3
 );
 
@@ -100,6 +106,9 @@ module control (
         mem_size = `SZ_W;
         jump = 1'b0;
         csr = 1'b0;
+        ecall = 1'b0;
+        ebreak = 1'b0;
+        mret = 1'b0;
         alu_b_src = `B_RS2;
         alu_a_src = `A_RS1;
         result_src = `RES_ALU;
@@ -217,14 +226,30 @@ module control (
         // (funct3[1:0]: 01 write, 10 set bits, 11 clear bits; funct3[2]: the
         // source is the 5-bit immediate in the rs1 field, not register rs1).
         // Which CSRs exist, and which are read-only, is csr.v's business: it
-        // flags the rest as illegal itself. funct3 000 is ecall/ebreak/mret:
-        // illegal until there are traps. 100 is not allocated.
+        // flags the rest as illegal itself. 100 is not allocated.
+        //
+        // funct3 000 is the group with no register operands: instr[31:20]
+        // ({funct7, rs2}) names the instruction, and the rs1 and rd fields
+        // must be 0, or the encoding is reserved (illegal). Each one writes no
+        // register; what it does to the PC and the CSRs is cpu.v's business.
+        // The rest of the group is illegal here: sret/uret (no S or U mode),
+        // wfi (until there are interrupts to wait for), sfence.vma (no MMU).
         `OP_SYSTEM: begin
             case (funct3)
                 3'b001, 3'b010, 3'b011, 3'b101, 3'b110, 3'b111: begin
                     csr = 1'b1;
                     reg_write = 1'b1;
                     result_src = `RES_CSR;
+                end
+                3'b000: begin
+                    if (rs1 != 5'd0 || rd != 5'd0)
+                        illegal = 1'b1;
+                    else case ({funct7, rs2})
+                        `F12_ECALL:  ecall  = 1'b1;
+                        `F12_EBREAK: ebreak = 1'b1;
+                        `F12_MRET:   mret   = 1'b1;
+                        default:     illegal = 1'b1;
+                    endcase
                 end
                 default: illegal = 1'b1;
             endcase

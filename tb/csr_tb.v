@@ -1,18 +1,21 @@
 // csr_tb.v — self-checking testbench for the CSR block (the cycle and
-// instruction counters).
+// instruction counters, the trap CSRs, trap entry and mret).
 // Run: make sim MOD=csr      (waveform: make wave MOD=csr)
 //
 // Two parts:
 //   1. Named tests, one per rule in csr.v's header: counting from reset, the
 //      read-only copies, write/set/clear, carries into the high halves, a write
 //      beating the increment, what is illegal (and that illegal writes write
-//      nothing).
+//      nothing); the trap CSRs' fixed bits, trap entry, mret, a trap dropping
+//      a write in the same cycle.
 //   2. A random run against a reference model kept here: 4000 cycles of random
-//      accesses (legal and not), retires and the occasional reset. Every cycle,
-//      rdata and illegal must match the model.
+//      accesses (legal and not), retires, traps, mrets and the occasional
+//      reset. Every cycle, rdata, illegal, tvec, epc and (on a legal write)
+//      wnew must match the model.
 // The model is written differently from the RTL where it can be: it knows the
-// CSRs as a list of addresses and "read-only" as "address >= 0xC00", where
-// the RTL decodes bits.
+// CSRs as a list of addresses, "read-only" as "address >= 0xC00", and the
+// fixed bits as one expression per CSR, where the RTL decodes bits and uses
+// one write mask.
 //
 // Inputs change on the falling edge; outputs are checked 1 ns later (they are
 // combinational), and the model steps on every rising edge, as the RTL does.
@@ -25,11 +28,15 @@ module csr_tb;
     reg  [11:0] addr = 12'd0;
     reg  [1:0]  op = 2'b00;
     reg  [31:0] src = 32'd0;
-    wire [31:0] rdata;
+    reg         trap = 1'b0, mret = 1'b0;
+    reg  [31:0] tcause = 32'd0, tpc = 32'd0, tval = 32'd0;
+    wire [31:0] rdata, wnew, tvec, epc;
     wire        illegal;
 
     csr dut (.clk(clk), .rst(rst), .en(en), .addr(addr), .op(op), .src(src),
-             .src_x0(src_x0), .retire(retire), .rdata(rdata), .illegal(illegal));
+             .src_x0(src_x0), .retire(retire),
+             .trap(trap), .trap_cause(tcause), .trap_pc(tpc), .trap_val(tval), .mret(mret),
+             .rdata(rdata), .illegal(illegal), .wnew(wnew), .tvec(tvec), .epc(epc));
 
     always #5 clk = !clk;
 
@@ -43,9 +50,15 @@ module csr_tb;
 
     // ---- the reference model ----
     reg [63:0] m_cyc, m_ins;
+    // the trap CSRs, as they read (mstatus with MPP's 11 included)
+    reg [31:0] m_mstatus, m_mtvec, m_mepc, m_mscratch, m_mcause, m_mtval;
     function m_known(input [11:0] a);
         m_known = (a == 12'hB00 || a == 12'hB80 || a == 12'hB02 || a == 12'hB82 ||
-                   a == 12'hC00 || a == 12'hC80 || a == 12'hC02 || a == 12'hC82);
+                   a == 12'hC00 || a == 12'hC80 || a == 12'hC02 || a == 12'hC82 ||
+                   a == 12'h300 || a == 12'h301 || a == 12'h304 || a == 12'h305 ||
+                   a == 12'h310 || a == 12'h340 || a == 12'h341 || a == 12'h342 ||
+                   a == 12'h343 || a == 12'h344 ||
+                   (a >= 12'hF11 && a <= 12'hF15));
     endfunction
     function [31:0] m_read(input [11:0] a);
         case (a)
@@ -53,8 +66,28 @@ module csr_tb;
             12'hB80, 12'hC80: m_read = m_cyc[63:32];
             12'hB02, 12'hC02: m_read = m_ins[31:0];
             12'hB82, 12'hC82: m_read = m_ins[63:32];
-            default:          m_read = 32'd0;
+            12'h300:          m_read = m_mstatus;
+            12'h301:          m_read = 32'h4000_0100;     // RV32I
+            12'h305:          m_read = m_mtvec;
+            12'h340:          m_read = m_mscratch;
+            12'h341:          m_read = m_mepc;
+            12'h342:          m_read = m_mcause;
+            12'h343:          m_read = m_mtval;
+            default:          m_read = 32'd0;             // incl. the constant-0 CSRs
         endcase
+    endfunction
+    // what a CSR holds after a write of v: its fixed bits stay
+    function [31:0] m_new(input [11:0] a, input [31:0] v);
+        case (a)
+            12'h300:          m_new = 32'h0000_1800 | (v & 32'h0000_0088);  // MPP=11; MPIE, MIE
+            12'h305, 12'h341: m_new = {v[31:2], 2'b00};
+            12'h301:          m_new = 32'h4000_0100;
+            12'h304, 12'h310, 12'h344: m_new = 32'd0;
+            default:          m_new = v;
+        endcase
+    endfunction
+    function [31:0] m_nv(input [1:0] o, input [11:0] a, input [31:0] s);
+        m_nv = m_new(a, (o == 2'b01) ? s : (o == 2'b10) ? (m_read(a) | s) : (m_read(a) & ~s));
     endfunction
     function m_writes(input [1:0] o, input x0);
         m_writes = (o == 2'b01) ? 1'b1 : !x0;        // csrrw always; rs/rc unless x0
@@ -69,16 +102,35 @@ module csr_tb;
     always @(posedge clk) begin
         if (rst) begin
             m_cyc = 0; m_ins = 0;
+            m_mstatus = 32'h0000_1800; m_mtvec = 0; m_mepc = 0;
+            m_mscratch = 0; m_mcause = 0; m_mtval = 0;
         end else begin
-            mwe = en && m_writes(op, src_x0) && !m_illegal(en, addr, op, src_x0);
-            nv  = (op == 2'b01) ? src : (op == 2'b10) ? (m_read(addr) | src)
-                                                       : (m_read(addr) & ~src);
+            // a trapping instruction has no effect: its CSR write is dropped
+            mwe = en && m_writes(op, src_x0) && !m_illegal(en, addr, op, src_x0) && !trap;
+            nv  = m_nv(op, addr, src);
             if (mwe && addr == 12'hB00)      m_cyc = {m_cyc[63:32], nv};
             else if (mwe && addr == 12'hB80) m_cyc = {nv, m_cyc[31:0]};
             else                             m_cyc = m_cyc + 1;
             if (mwe && addr == 12'hB02)      m_ins = {m_ins[63:32], nv};
             else if (mwe && addr == 12'hB82) m_ins = {nv, m_ins[31:0]};
             else if (retire)                 m_ins = m_ins + 1;
+            if (trap) begin                  // MPIE <- MIE, MIE <- 0
+                m_mepc    = {tpc[31:2], 2'b00};
+                m_mcause  = tcause;
+                m_mtval   = tval;
+                m_mstatus = 32'h0000_1800 | (m_mstatus[3] ? 32'h80 : 32'h0);
+            end else if (mret) begin         // MIE <- MPIE, MPIE <- 1
+                m_mstatus = 32'h0000_1880 | (m_mstatus[7] ? 32'h08 : 32'h0);
+            end else if (mwe) begin
+                case (addr)
+                    12'h300: m_mstatus  = nv;
+                    12'h305: m_mtvec    = nv;
+                    12'h340: m_mscratch = nv;
+                    12'h341: m_mepc     = nv;
+                    12'h342: m_mcause   = nv;
+                    12'h343: m_mtval    = nv;
+                endcase
+            end
         end
     end
 
@@ -92,10 +144,13 @@ module csr_tb;
         #1;
         got = rdata; got_ill = illegal;
         checks = checks + 1;
-        if (rdata !== m_read(a) || illegal !== m_illegal(e, a, o, x0)) begin
+        if (rdata !== m_read(a) || illegal !== m_illegal(e, a, o, x0) ||
+            tvec !== m_mtvec || epc !== m_mepc ||
+            (e && m_writes(o, x0) && !m_illegal(e, a, o, x0) && wnew !== m_nv(o, a, s))) begin
             errors = errors + 1;
-            $display("FAIL: t=%0t en=%b addr=%h op=%b src=%h x0=%b: rdata %h illegal %b, model %h %b",
-                     $time, e, a, o, s, x0, rdata, illegal, m_read(a), m_illegal(e, a, o, x0));
+            $display("FAIL: t=%0t en=%b addr=%h op=%b src=%h x0=%b trap=%b mret=%b: rdata %h illegal %b wnew %h tvec %h epc %h, model %h %b %h %h %h",
+                     $time, e, a, o, s, x0, trap, mret, rdata, illegal, wnew, tvec, epc,
+                     m_read(a), m_illegal(e, a, o, x0), m_nv(o, a, s), m_mtvec, m_mepc);
         end
         @(negedge clk);
     end
@@ -112,18 +167,33 @@ module csr_tb;
     integer i, k;
     reg [31:0] v0, v1;
     reg [11:0] ra;
-    reg [11:0] bad [0:7];
-    reg [11:0] good [0:7];
+    reg [11:0] bad [0:31];
+    reg [11:0] good [0:31];
 
     initial begin
         $dumpfile("build/csr.vcd");
         $dumpvars(0, csr_tb);
         good[0] = `CSR_MCYCLE;  good[1] = `CSR_MCYCLEH;  good[2] = `CSR_MINSTRET; good[3] = `CSR_MINSTRETH;
         good[4] = `CSR_CYCLE;   good[5] = `CSR_CYCLEH;   good[6] = `CSR_INSTRET;  good[7] = `CSR_INSTRETH;
+        good[8]  = `CSR_MSTATUS;  good[9]  = `CSR_MTVEC; good[10] = `CSR_MSCRATCH; good[11] = `CSR_MEPC;
+        good[12] = `CSR_MCAUSE;   good[13] = `CSR_MTVAL; good[14] = `CSR_MISA;     good[15] = `CSR_MIE;
+        good[16] = `CSR_MSTATUSH; good[17] = `CSR_MIP;   good[18] = `CSR_MVENDORID; good[19] = `CSR_MARCHID;
+        good[20] = `CSR_MIMPID;   good[21] = `CSR_MHARTID; good[22] = `CSR_MCONFIGPTR;
+        // the trap CSRs again: they have the most to get wrong
+        good[23] = `CSR_MSTATUS;  good[24] = `CSR_MTVEC; good[25] = `CSR_MEPC;     good[26] = `CSR_MSCRATCH;
+        good[27] = `CSR_MCAUSE;   good[28] = `CSR_MTVAL; good[29] = `CSR_MSTATUS;  good[30] = `CSR_MEPC;
+        good[31] = `CSR_MTVEC;
         // not implemented: time (0xC01, until there is a timer), neighbours of the
-        // real ones (a decoder that ignores a bit accepts them), mstatus, 0, the top
-        bad[0] = 12'hC01; bad[1] = 12'hB01; bad[2] = 12'hB03; bad[3] = 12'h300;
+        // real ones (a decoder that ignores a bit accepts them), 0, the top;
+        // medeleg/mideleg (0x302/303: only with S-mode), mcounteren (0x306: only
+        // with U-mode), mstatus/mepc neighbours, debug (0x7B0), S-mode CSRs
+        bad[0] = 12'hC01; bad[1] = 12'hB01; bad[2] = 12'hB03; bad[3] = 12'h302;
         bad[4] = 12'h000; bad[5] = 12'hFFF; bad[6] = 12'h380; bad[7] = 12'hC03;
+        bad[8] = 12'h303; bad[9] = 12'h306; bad[10] = 12'h345; bad[11] = 12'h311;
+        bad[12] = 12'h7B0; bad[13] = 12'hF10; bad[14] = 12'hF16; bad[15] = 12'h100;
+        bad[16] = 12'h105; bad[17] = 12'h141; bad[18] = 12'hB04; bad[19] = 12'h308;
+        bad[20] = 12'h740; bad[21] = 12'h341 ^ 12'h400; bad[22] = 12'h305 ^ 12'h100; bad[23] = 12'hB41;
+        for (k = 24; k < 32; k = k + 1) bad[k] = bad[k - 24];
 
         @(negedge clk); @(negedge clk);
         rst = 1'b0;     // released on a falling edge: the cycle up to the next rising edge is cycle 0
@@ -201,17 +271,115 @@ module csr_tb;
         cyc(0, `CSR_MINSTRET, `CSR_OP_WRITE, 32'h5, 0, 0);
         rd(`CSR_MINSTRET); chk("... and writes nothing: minstret still 60", got == 60);
 
+        // give the trap CSRs values, so the reset below has something to clear
+        wr(`CSR_MSCRATCH, 32'h0000_0055); wr(`CSR_MTVEC, 32'h0000_0400);
+        wr(`CSR_MEPC, 32'h0000_0044);     wr(`CSR_MCAUSE, 32'd7);
+        wr(`CSR_MTVAL, 32'h0000_0099);    wr(`CSR_MSTATUS, 32'h0000_0088);
+
         $display("--- reset ---");
         rst = 1'b1;
         @(negedge clk) rst = 1'b0;
         rd(`CSR_MCYCLE);   chk("reset clears mcycle", got == 0);
         rd(`CSR_MINSTRETH); chk("reset clears minstreth", got == 0);
         rd(`CSR_MCYCLEH);   chk("reset clears mcycleh", got == 0);
+        rd(`CSR_MSTATUS);   chk("reset: mstatus = 1800 (MPP = M, MIE = MPIE = 0)", got == 32'h1800);
+        rd(`CSR_MTVEC);     chk("reset: mtvec = 0", got == 0 && tvec == 0);
+        rd(`CSR_MEPC);      chk("reset: mepc = 0", got == 0 && epc == 0);
+        rd(`CSR_MCAUSE);    chk("reset: mcause = 0", got == 0);
+        rd(`CSR_MTVAL);     chk("reset: mtval = 0", got == 0);
+        rd(`CSR_MSCRATCH);  chk("reset: mscratch = 0", got == 0);
+
+        $display("--- the trap CSRs: what a write can change ---");
+        wr(`CSR_MSCRATCH, 32'hA5A5_5A5A);
+        rd(`CSR_MSCRATCH);  chk("mscratch: all 32 bits", got == 32'hA5A5_5A5A);
+        setb(`CSR_MSCRATCH, 32'h0000_FFFF);
+        clrb(`CSR_MSCRATCH, 32'hFF00_0000);
+        rd(`CSR_MSCRATCH);  chk("mscratch: set then clear bits: 00A5FFFF", got == 32'h00A5_FFFF);
+        wr(`CSR_MTVEC, 32'h0000_1235);
+        rd(`CSR_MTVEC);     chk("mtvec written 1235 reads 1234 (MODE 01 = vectored: not here)", got == 32'h1234);
+        chk("... and tvec = 1234", tvec == 32'h1234);
+        wr(`CSR_MTVEC, 32'h8000_0003);
+        rd(`CSR_MTVEC);     chk("mtvec written 80000003 reads 80000000", got == 32'h8000_0000);
+        wr(`CSR_MEPC, 32'h0000_0807);
+        rd(`CSR_MEPC);      chk("mepc written 807 reads 804", got == 32'h804 && epc == 32'h804);
+        wr(`CSR_MCAUSE, 32'h8000_000B);
+        rd(`CSR_MCAUSE);    chk("mcause: all 32 bits", got == 32'h8000_000B);
+        wr(`CSR_MTVAL, 32'hDEAD_BEEF);
+        rd(`CSR_MTVAL);     chk("mtval: all 32 bits", got == 32'hDEAD_BEEF);
+        wr(`CSR_MSTATUS, 32'hFFFF_FFFF);
+        rd(`CSR_MSTATUS);   chk("mstatus written FFFFFFFF reads 1888: MPP, MPIE, MIE", got == 32'h1888);
+        wr(`CSR_MSTATUS, 32'd0);
+        rd(`CSR_MSTATUS);   chk("mstatus written 0 reads 1800: MPP stays M", got == 32'h1800);
+        setb(`CSR_MSTATUS, 32'h8);
+        clrb(`CSR_MSTATUS, 32'h1800);
+        rd(`CSR_MSTATUS);   chk("mstatus: set MIE, clear MPP: 1808", got == 32'h1808);
+        wr(`CSR_MISA, 32'd0);
+        chk("misa: a write is legal", !got_ill);
+        rd(`CSR_MISA);      chk("... and ignored: misa = 40000100 (RV32I)", got == 32'h4000_0100);
+        wr(`CSR_MIE, 32'hFFFF_FFFF);
+        rd(`CSR_MIE);       chk("mie: writes ignored, reads 0 (no interrupts)", got == 0 && !got_ill);
+        rd(`CSR_MHARTID);   chk("mhartid: legal to read, 0", got == 0 && !got_ill);
+        cyc(1, `CSR_MHARTID, `CSR_OP_WRITE, 32'd1, 0, 0);
+        chk("mhartid: read-only, a write is illegal", got_ill);
+        cyc(1, 12'h302, `CSR_OP_SET, 0, 1, 0);
+        chk("medeleg (no S-mode): illegal", got_ill);
+
+        $display("--- a trap ---");
+        wr(`CSR_MSTATUS, 32'h8);              // MIE = 1, MPIE = 0
+        wr(`CSR_MSCRATCH, 32'h1111);
+        wr(`CSR_MTVEC, 32'h200);
+        trap = 1; tcause = 32'd2; tpc = 32'h124; tval = 32'hFFFF_FFFF;
+        idle;
+        trap = 0;
+        rd(`CSR_MEPC);      chk("trap: mepc = its PC, 124", got == 32'h124);
+        rd(`CSR_MCAUSE);    chk("trap: mcause = 2", got == 2);
+        rd(`CSR_MTVAL);     chk("trap: mtval = FFFFFFFF", got == 32'hFFFF_FFFF);
+        rd(`CSR_MSTATUS);   chk("trap: MPIE <- MIE (1), MIE <- 0: 1880", got == 32'h1880);
+        rd(`CSR_MSCRATCH);  chk("trap: mscratch untouched", got == 32'h1111);
+        rd(`CSR_MTVEC);     chk("trap: mtvec untouched", got == 32'h200);
+        trap = 1; tcause = 32'd4; tpc = 32'h300; tval = 32'h102;
+        idle;
+        trap = 0;
+        rd(`CSR_MTVAL);     chk("trap: mtval keeps its low bits (address 102)", got == 32'h102);
+        rd(`CSR_MSTATUS);   chk("trap with MIE = 0: MPIE <- 0: 1800", got == 32'h1800);
+
+        $display("--- mret ---");
+        wr(`CSR_MSTATUS, 32'h80);             // MPIE = 1, MIE = 0
+        mret = 1; idle; mret = 0;
+        rd(`CSR_MSTATUS);   chk("mret: MIE <- MPIE (1), MPIE <- 1: 1888", got == 32'h1888);
+        wr(`CSR_MSTATUS, 32'h08);             // MPIE = 0, MIE = 1
+        mret = 1; idle; mret = 0;
+        rd(`CSR_MSTATUS);   chk("mret: MIE <- MPIE (0), MPIE <- 1: 1880", got == 32'h1880);
+        rd(`CSR_MEPC);      chk("mret leaves mepc alone", got == 32'h300);
+
+        $display("--- a trap drops a CSR write in the same cycle ---");
+        wr(`CSR_MSCRATCH, 32'h2222);
+        trap = 1; tcause = 32'd11; tpc = 32'h400; tval = 32'd0;
+        wr(`CSR_MSCRATCH, 32'h3333);
+        trap = 0;
+        rd(`CSR_MSCRATCH);  chk("mscratch keeps 2222", got == 32'h2222);
+        trap = 1; tpc = 32'h500;
+        wr(`CSR_MEPC, 32'h888);
+        trap = 0;
+        rd(`CSR_MEPC);      chk("mepc = the trap's PC, 500, not the write's 888", got == 32'h500);
+        wr(`CSR_MSTATUS, 32'h08);
+        trap = 1;
+        wr(`CSR_MSTATUS, 32'h00);
+        trap = 0;
+        rd(`CSR_MSTATUS);   chk("mstatus: the trap's 1880, not the write's 1800", got == 32'h1880);
+        wr(`CSR_MCYCLE, 32'd1000);
+        trap = 1;
+        wr(`CSR_MCYCLE, 32'd5);
+        trap = 0;
+        rd(`CSR_MCYCLE);    chk("mcycle not written (5): it counted, 1001", got == 1001);
+        wr(`CSR_MSTATUS, 32'h80);
+        trap = 1; mret = 1; idle; trap = 0; mret = 0;
+        rd(`CSR_MSTATUS);   chk("trap and mret together: the trap wins, 1800", got == 32'h1800);
 
         $display("--- random, against the model ---");
         k = checks;
         for (i = 0; i < 4000; i = i + 1) begin
-            ra = ($random & 3) != 0 ? good[$random & 7] : bad[$random & 7];
+            ra = ($random & 3) != 0 ? good[$random & 31] : bad[$random & 31];
             case ($random & 7)
                 0:       v1 = 0;
                 1:       v1 = 32'hFFFF_FFFF;
@@ -222,6 +390,9 @@ module csr_tb;
                 rst = 1'b1;
                 @(negedge clk) rst = 1'b0;
             end
+            trap = ($random & 15) == 0;                          // a trap, an mret now and then
+            mret = ($random & 15) == 0;
+            tcause = $random; tpc = $random; tval = $random;
             case ($random & 3)
                 0: cyc(0, ra, $random, v1, $random, $random);                  // not a CSR instr
                 1: cyc(1, ra, `CSR_OP_SET, 0, 1, $random);                     // a read
@@ -230,6 +401,7 @@ module csr_tb;
                 3: cyc(1, ra, `CSR_OP_WRITE, v1, v1 == 0 && ($random & 1), $random);
             endcase
         end
+        trap = 0; mret = 0;
         $display("  %0d random cycles checked", checks - k);
 
         $display("--------------------------------------------------");

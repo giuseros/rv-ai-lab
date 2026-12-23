@@ -1,8 +1,12 @@
 // control_tb.v — self-checking testbench for the RV32I control unit.
 // Run: make sim MOD=control      (waveform: make wave MOD=control)
 //
-// The control unit is combinational: drive opcode/funct3/funct7, wait a
-// delta, compare all thirteen outputs at once.
+// The control unit is combinational: drive opcode/funct3/funct7 (and the
+// rs2/rs1/rd fields), wait a delta, compare every output at once.
+//
+// The rs2/rs1/rd fields only matter for SYSTEM with funct3 000 (ecall,
+// ebreak, mret: chk_sys). Every other vector (chk) runs twice, with all three
+// fields 0 and with all three 31, so no other instruction may depend on them.
 //
 // Every vector specifies EVERY output. There are no don't-cares, because the
 // ALU is the address adder for every instruction that needs an address (see
@@ -23,9 +27,10 @@ module control_tb;
 
     reg  [6:0] opcode, funct7;
     reg  [2:0] funct3;
+    reg  [4:0] rs2, rs1, rd;
 
     wire       reg_write, alu_b_src, mem_read, mem_write, load_unsigned;
-    wire       branch, jump, jalr, csr, illegal;
+    wire       branch, jump, jalr, csr, ecall, ebreak, mret, illegal;
     wire [1:0] alu_a_src, result_src, mem_size;
     wire [3:0] alu_op;
 
@@ -41,16 +46,18 @@ module control_tb;
 
     control dut (
         .opcode(opcode), .funct3(funct3), .funct7(funct7),
+        .rs2(rs2), .rs1(rs1), .rd(rd),
         .reg_write(reg_write), .alu_a_src(alu_a_src), .alu_b_src(alu_b_src),
         .alu_op(alu_op), .result_src(result_src), .mem_read(mem_read), .mem_write(mem_write),
         .mem_size(mem_size), .load_unsigned(load_unsigned), .branch(branch),
-        .jump(jump), .jalr(jalr), .csr(csr), .illegal(illegal)
+        .jump(jump), .jalr(jalr), .csr(csr),
+        .ecall(ecall), .ebreak(ebreak), .mret(mret), .illegal(illegal)
     );
 
-    // the thirteen outputs packed into one word, MSB..LSB
-    wire [19:0] act = {reg_write, alu_a_src, alu_b_src, alu_op, result_src,
+    // every output packed into one word, MSB..LSB
+    wire [22:0] act = {reg_write, alu_a_src, alu_b_src, alu_op, result_src,
                        mem_read, mem_write, mem_size, load_unsigned, branch, jump, jalr,
-                       csr, illegal};
+                       csr, ecall, ebreak, mret, illegal};
 
     // ---- pretty-printers for the multi-bit fields ----
     function [8*4:1] aname(input [1:0] v);
@@ -82,6 +89,7 @@ module control_tb;
     // so a stale (latched) value is visible on the vector that follows.
     task poison(input integer sel);
     begin
+        rs2 = 5'd0; rs1 = 5'd0; rd = 5'd0;
         case (sel)
             0: begin opcode = `OP_R;      funct3 = 3'b111; funct7 = F0; end // alu_op=AND
             1: begin opcode = `OP_LOAD;   funct3 = 3'b100; funct7 = F0; end // MEM,SZ_B,unsigned
@@ -91,83 +99,116 @@ module control_tb;
             5: begin opcode = `OP_JALR;   funct3 = 3'b000; funct7 = F0; end // jalr
             6: begin opcode = `OP_LUI;    funct3 = 3'b000; funct7 = F0; end // A_ZERO
             7: begin opcode = `OP_SYSTEM; funct3 = 3'b011; funct7 = F0; end // csr,RES_CSR
+            8: begin opcode = `OP_SYSTEM; funct3 = 3'b000; funct7 = F0; end // ecall
+            9: begin opcode = `OP_SYSTEM; funct3 = 3'b000; funct7 = F0; rs2 = 5'd1; end // ebreak
+           10: begin opcode = `OP_SYSTEM; funct3 = 3'b000; funct7 = 7'b0011000; rs2 = 5'd2; end // mret
             default: begin opcode = 7'b1111111; funct3 = 3'b111; funct7 = F1; end // illegal
         endcase
         #1;
     end
     endtask
 
-    task chk(input [8*14:1] name, input [6:0] op, input [2:0] f3,
-             input [6:0] f7, input [19:0] exp);
+    // One vector, after the current poison. `show`: print "ok" (once per
+    // vector, on the first poison).
+    task chk_one(input [8*14:1] name, input [6:0] op, input [2:0] f3, input [6:0] f7,
+                 input [4:0] r2, input [4:0] r1, input [4:0] d, input [22:0] exp,
+                 input show);
         begin
             poison(pz);
-            opcode = op; funct3 = f3; funct7 = f7;
+            opcode = op; funct3 = f3; funct7 = f7; rs2 = r2; rs1 = r1; rd = d;
             #1;
             checks = checks + 1;
             if (act === exp) begin
-                if (pz == 0) $display("  ok: %0s", name);
+                if (pz == 0 && show) $display("  ok: %0s", name);
             end else begin
                 errors = errors + 1;
-                $display("FAIL: %0s  opcode=%b funct3=%b funct7=%b  [after poison %0d]",
-                         name, op, f3, f7, pz);
-                dbit("reg_write    ", exp[19],    reg_write);
-                if (exp[18:17] !== alu_a_src)
+                $display("FAIL: %0s  opcode=%b funct3=%b funct7=%b rs2=%0d rs1=%0d rd=%0d  [after poison %0d]",
+                         name, op, f3, f7, r2, r1, d, pz);
+                dbit("reg_write    ", exp[22],    reg_write);
+                if (exp[21:20] !== alu_a_src)
                     $display("          alu_a_src     expected %0s, got %0s",
-                             aname(exp[18:17]), aname(alu_a_src));
-                if (exp[16] !== alu_b_src)
+                             aname(exp[21:20]), aname(alu_a_src));
+                if (exp[19] !== alu_b_src)
                     $display("          alu_b_src     expected %0s, got %0s",
-                             bname(exp[16]), bname(alu_b_src));
-                if (exp[15:12] !== alu_op)
+                             bname(exp[19]), bname(alu_b_src));
+                if (exp[18:15] !== alu_op)
                     $display("          alu_op        expected %0s, got %0s",
-                             oname(exp[15:12]), oname(alu_op));
-                if (exp[11:10] !== result_src)
+                             oname(exp[18:15]), oname(alu_op));
+                if (exp[14:13] !== result_src)
                     $display("          result_src    expected %0s, got %0s",
-                             rname(exp[11:10]), rname(result_src));
-                dbit("mem_read     ", exp[9], mem_read);
-                dbit("mem_write    ", exp[8], mem_write);
-                if (exp[7:6] !== mem_size)
+                             rname(exp[14:13]), rname(result_src));
+                dbit("mem_read     ", exp[12], mem_read);
+                dbit("mem_write    ", exp[11], mem_write);
+                if (exp[10:9] !== mem_size)
                     $display("          mem_size      expected %0s, got %0s",
-                             sname(exp[7:6]), sname(mem_size));
-                dbit("load_unsigned", exp[5], load_unsigned);
-                dbit("branch       ", exp[4], branch);
-                dbit("jump         ", exp[3], jump);
-                dbit("jalr         ", exp[2], jalr);
-                dbit("csr          ", exp[1], csr);
+                             sname(exp[10:9]), sname(mem_size));
+                dbit("load_unsigned", exp[8], load_unsigned);
+                dbit("branch       ", exp[7], branch);
+                dbit("jump         ", exp[6], jump);
+                dbit("jalr         ", exp[5], jalr);
+                dbit("csr          ", exp[4], csr);
+                dbit("ecall        ", exp[3], ecall);
+                dbit("ebreak       ", exp[2], ebreak);
+                dbit("mret         ", exp[1], mret);
                 dbit("illegal      ", exp[0], illegal);
             end
         end
     endtask
 
+    // Any instruction but SYSTEM/000: its outputs must not depend on the
+    // rs2/rs1/rd fields, so try them all 0 and all 31.
+    task chk(input [8*14:1] name, input [6:0] op, input [2:0] f3,
+             input [6:0] f7, input [22:0] exp);
+        begin
+            chk_one(name, op, f3, f7, 5'd0,  5'd0,  5'd0,  exp, 1'b1);
+            chk_one(name, op, f3, f7, 5'd31, 5'd31, 5'd31, exp, 1'b0);
+        end
+    endtask
+
+    // SYSTEM with funct3 000: instr[31:20] = {f7, r2}, plus the rs1/rd fields.
+    task chk_sys(input [8*14:1] name, input [6:0] f7, input [4:0] r2,
+                 input [4:0] r1, input [4:0] d, input [22:0] exp);
+        chk_one(name, `OP_SYSTEM, 3'b000, f7, r2, r1, d, exp, 1'b1);
+    endtask
+
     // ---- expected-value builders, one per instruction class ----
-    function [19:0] R(input [3:0] o);
-        R = {1'b1, `A_RS1, `B_RS2, o, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 5'b00000};
+    function [22:0] R(input [3:0] o);
+        R = {1'b1, `A_RS1, `B_RS2, o, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 8'b00000000};
     endfunction
-    function [19:0] I(input [3:0] o);
-        I = {1'b1, `A_RS1, `B_IMM, o, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 5'b00000};
+    function [22:0] I(input [3:0] o);
+        I = {1'b1, `A_RS1, `B_IMM, o, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 8'b00000000};
     endfunction
-    function [19:0] LD(input [1:0] sz, input u);
-        LD = {1'b1, `A_RS1, `B_IMM, `ALU_ADD, `RES_MEM, 1'b1, 1'b0, sz, u, 5'b00000};
+    function [22:0] LD(input [1:0] sz, input u);
+        LD = {1'b1, `A_RS1, `B_IMM, `ALU_ADD, `RES_MEM, 1'b1, 1'b0, sz, u, 8'b00000000};
     endfunction
-    function [19:0] ST(input [1:0] sz);
-        ST = {1'b0, `A_RS1, `B_IMM, `ALU_ADD, `RES_ALU, 1'b0, 1'b1, sz, 1'b0, 5'b00000};
+    function [22:0] ST(input [1:0] sz);
+        ST = {1'b0, `A_RS1, `B_IMM, `ALU_ADD, `RES_ALU, 1'b0, 1'b1, sz, 1'b0, 8'b00000000};
     endfunction
-    function [19:0] BR;
+    function [22:0] BR;
         input dummy;
-        BR = {1'b0, `A_PC, `B_IMM, `ALU_ADD, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 5'b10000};
+        BR = {1'b0, `A_PC, `B_IMM, `ALU_ADD, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 8'b10000000};
     endfunction
-    function [19:0] BAD;
+    function [22:0] BAD;
         input dummy;
-        BAD = {1'b0, `A_RS1, `B_RS2, `ALU_ADD, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 5'b00001};
+        BAD = {1'b0, `A_RS1, `B_RS2, `ALU_ADD, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 8'b00000001};
     endfunction
 
-    localparam [19:0] E_LUI   = {1'b1, `A_ZERO, `B_IMM, `ALU_ADD, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 5'b00000};
-    localparam [19:0] E_AUIPC = {1'b1, `A_PC,   `B_IMM, `ALU_ADD, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 5'b00000};
-    localparam [19:0] E_JAL   = {1'b1, `A_PC,   `B_IMM, `ALU_ADD, `RES_PC4, 1'b0, 1'b0, `SZ_W, 1'b0, 5'b01000};
-    localparam [19:0] E_JALR  = {1'b1, `A_RS1,  `B_IMM, `ALU_ADD, `RES_PC4, 1'b0, 1'b0, `SZ_W, 1'b0, 5'b00100};
+    localparam [22:0] E_LUI   = {1'b1, `A_ZERO, `B_IMM, `ALU_ADD, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 8'b00000000};
+    localparam [22:0] E_AUIPC = {1'b1, `A_PC,   `B_IMM, `ALU_ADD, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 8'b00000000};
+    localparam [22:0] E_JAL   = {1'b1, `A_PC,   `B_IMM, `ALU_ADD, `RES_PC4, 1'b0, 1'b0, `SZ_W, 1'b0, 8'b01000000};
+    localparam [22:0] E_JALR  = {1'b1, `A_RS1,  `B_IMM, `ALU_ADD, `RES_PC4, 1'b0, 1'b0, `SZ_W, 1'b0, 8'b00100000};
     // CSR instructions: rd <- the CSR (RES_CSR); the ALU stays on its defaults
-    localparam [19:0] E_CSR   = {1'b1, `A_RS1,  `B_RS2, `ALU_ADD, `RES_CSR, 1'b0, 1'b0, `SZ_W, 1'b0, 5'b00010};
+    localparam [22:0] E_CSR   = {1'b1, `A_RS1,  `B_RS2, `ALU_ADD, `RES_CSR, 1'b0, 1'b0, `SZ_W, 1'b0, 8'b00010000};
+
+    // ecall / ebreak / mret: no register write, ALU on its defaults; the
+    // trap or the return is cpu.v's work.
+    function [22:0] SYS(input e, input b, input m);
+        SYS = {1'b0, `A_RS1, `B_RS2, `ALU_ADD, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0,
+               4'b0000, e, b, m, 1'b0};
+    endfunction
 
     localparam [6:0] F0 = 7'b0000000, F1 = 7'b0100000;
+    localparam [6:0] F_MRET = 7'b0011000;      // mret = {0011000, 00010}
 
     // The full vector list, wrapped in a task so it can be replayed once per
     // poison instruction (see `poison` above).
@@ -238,9 +279,31 @@ module control_tb;
             chk("csrrsi        ", `OP_SYSTEM, 3'b110, F0, E_CSR);
             chk("csrrci        ", `OP_SYSTEM, 3'b111, F0, E_CSR);
             chk("csrrs csr hi  ", `OP_SYSTEM, 3'b010, 7'b1100000, E_CSR);  // funct7 = CSR address
-            chk("ecall/ebreak  ", `OP_SYSTEM, 3'b000, F0, BAD(1'b0));      // until traps
-            chk("mret          ", `OP_SYSTEM, 3'b000, 7'b0011000, BAD(1'b0));
             chk("system f3=100 ", `OP_SYSTEM, 3'b100, F0, BAD(1'b0));
+
+            $display("--- ecall / ebreak / mret (SYSTEM, funct3 000) -------------");
+            //       name               funct7      rs2    rs1    rd
+            chk_sys("ecall         ", F0,         5'd0,  5'd0,  5'd0,  SYS(1'b1, 1'b0, 1'b0));
+            chk_sys("ebreak        ", F0,         5'd1,  5'd0,  5'd0,  SYS(1'b0, 1'b1, 1'b0));
+            chk_sys("mret          ", F_MRET,     5'd2,  5'd0,  5'd0,  SYS(1'b0, 1'b0, 1'b1));
+            // rs1 and rd must be 0 (else the encoding is reserved)
+            chk_sys("ecall rd=1    ", F0,         5'd0,  5'd0,  5'd1,  BAD(1'b0));
+            chk_sys("ecall rs1=1   ", F0,         5'd0,  5'd1,  5'd0,  BAD(1'b0));
+            chk_sys("ebreak rd=31  ", F0,         5'd1,  5'd0,  5'd31, BAD(1'b0));
+            chk_sys("ebreak rs1=16 ", F0,         5'd1,  5'd16, 5'd0,  BAD(1'b0));
+            chk_sys("mret rd=16    ", F_MRET,     5'd2,  5'd0,  5'd16, BAD(1'b0));
+            chk_sys("mret rs1=1    ", F_MRET,     5'd2,  5'd1,  5'd0,  BAD(1'b0));
+            // neighbours: each differs from a real one only where a lazy
+            // decoder would not look
+            chk_sys("f12=003       ", F0,         5'd3,  5'd0,  5'd0,  BAD(1'b0)); // ebreak by rs2[0]
+            chk_sys("uret f12=002  ", F0,         5'd2,  5'd0,  5'd0,  BAD(1'b0)); // mret by rs2 alone
+            chk_sys("f12=300       ", F_MRET,     5'd0,  5'd0,  5'd0,  BAD(1'b0)); // mret by funct7 alone
+            chk_sys("sret f12=102  ", 7'b0001000, 5'd2,  5'd0,  5'd0,  BAD(1'b0)); // no S-mode
+            chk_sys("f12=800       ", 7'b1000000, 5'd0,  5'd0,  5'd0,  BAD(1'b0)); // ecall by rs2 alone
+            chk_sys("f12=801       ", 7'b1000000, 5'd1,  5'd0,  5'd0,  BAD(1'b0)); // ebreak by rs2 alone
+            chk_sys("wfi f12=105   ", 7'b0001000, 5'd5,  5'd0,  5'd0,  BAD(1'b0)); // until interrupts
+            chk_sys("dret f12=7b2  ", 7'b0111101, 5'd18, 5'd0,  5'd0,  BAD(1'b0)); // no debug mode
+            chk_sys("sfence.vma    ", 7'b0001001, 5'd5,  5'd0,  5'd0,  BAD(1'b0)); // no MMU
     
             $display("--- illegal opcodes ----------------------------------------");
             chk("opcode 0000000", 7'b0000000, 3'b000, F0, BAD(1'b0));
@@ -255,7 +318,7 @@ module control_tb;
 
         // Replay every vector after each poison, so a latched output cannot
         // hide behind a lucky predecessor.
-        for (pz = 0; pz < 9; pz = pz + 1)
+        for (pz = 0; pz < 12; pz = pz + 1)
             run_vectors;
 
 

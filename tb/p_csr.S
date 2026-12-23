@@ -9,8 +9,7 @@
 # Test data follows the rule "a wrong implementation gives a different answer":
 # set/clear use bit patterns where OR differs from XOR and AND-NOT from AND;
 # the counters are pushed to 0xFFFFFFFF so a missing carry into the high half
-# shows; the illegal accesses target a register holding a value nothing else
-# produces.
+# shows.
     .text
     .globl _start
 _start:
@@ -54,17 +53,12 @@ _start:
     csrr   x25, minstret        # FFFFFFFF; as it retires the counter wraps to 0
     csrr   x26, minstreth       # 78: 77 + the carry
 
-    # --- illegal: no effect, and not counted ---
-    li     x27, 0x5A5A5A5A      # (instret low half: 0 after the wrap, 1 after x26,
-    li     x30, 0               #  so these three instructions make it 4)
+    # --- after the wrap, instret's low half counts from 0 again ---
+    nop                         # (instret low half: 0 after the wrap, 1 after x26,
+    nop                         #  so these three instructions make it 4)
+    nop
     rdinstret x28               # 4
-    csrrw  x27, cycle, x11      # a write to a read-only CSR
-    csrrs  x27, cycle, x30      # set bits from a register (holding 0): a write too
-    csrrs  x27, 0x7C0, x0       # a CSR that does not exist
-    rdtime x27                  # time: not yet (it needs a timer)
-    ecall                       # SYSTEM with funct3 000: not until traps
-    rdinstret x29               # 5: none of the five illegal ones retired
-    sub    x31, x29, x28        # 1
+    # Illegal CSR accesses (they trap, and are not counted) are p_trap's job.
 
 loop:
     jal   x0, loop
