@@ -5,11 +5,11 @@
 #   make wave  MOD=regfile    # same, then open the waveform in gtkwave
 #   make trace PROG=p_mem     # run the soc, print one line per retired instruction
 #   make trace PROG=p_mem LAT=3   # same, on the SoC whose RAM answers 3 cycles late
-#   make run   PROG=count     # run sw/count.S (or sw/count.c) on one SoC: output, exit code, CPI
+#   make run   PROG=count     # run sw/test/count.S (or .c) on one SoC: output, exit code, CPI
 #                             #   add LAT=3 for slow memory, TRACE=1 for the retire log
 #   make dis   PROG=p_mem     # disassemble a test program
-#   make sim   MOD=boot       # the bootloader (sw/boot.c) receiving a program in sim
-#   make load  PROG=talk      # send sw/talk.c to the board's bootloader, then talk to it
+#   make sim   MOD=boot       # the bootloader (sw/boot/boot.c) receiving a program in sim
+#   make load  PROG=talk      # send sw/test/talk.c to the board's bootloader, then talk to it
 #   make clean
 #
 # Convention: each module <MOD> has rtl/<MOD>.v and a testbench tb/<MOD>_tb.v
@@ -27,7 +27,7 @@ IVFLAGS := -g2005 -Wall -I rtl
 # A module built from other modules lists them in DEPS_<MOD>.
 DEPS_console  := rtl/uart_tx.v rtl/uart_rx.v
 DEPS_ram_sync := rtl/ram_lane.v
-ifneq ($(filter soc boot,$(MOD)),)
+ifneq ($(filter soc boot gdb,$(MOD)),)
 SRCS := $(wildcard rtl/*.v) tb/tb_lib.v tb/$(MOD)_tb.v
 else
 SRCS := rtl/$(MOD).v $(DEPS_$(MOD)) tb/tb_lib.v tb/$(MOD)_tb.v
@@ -50,7 +50,7 @@ define HEX_LANES
 	for b in 0 1 2 3; do awk -v b=$$b '{print substr($$1, 7 - 2*b, 2)}' $@ > $@.b$$b; done
 endef
 
-# Assembly programs live in sw/ (programs you run) or tb/ (regression tests).
+# Assembly programs live in sw/test/ (programs you run) or tb/ (regression tests).
 define ASM_TO_HEX
 	$(RISCV)-as $(ASFLAGS) -o $(BUILD)/$*.o $<
 	$(RISCV)-ld -m elf32lriscv -Ttext=0 -o $(BUILD)/$*.elf $(BUILD)/$*.o
@@ -58,15 +58,17 @@ define ASM_TO_HEX
 	od -An -tx4 -v -w4 $(BUILD)/$*.bin | awk '{print $$1}' > $@
 	$(HEX_LANES)
 endef
-$(BUILD)/%.hex: sw/%.S | $(BUILD)
+$(BUILD)/%.hex: sw/test/%.S | $(BUILD)
 	$(ASM_TO_HEX)
 $(BUILD)/%.hex: tb/%.S | $(BUILD)
 	$(ASM_TO_HEX)
 
-# C programs (sw/<name>.c): compiled with the runtime in sw/rt/ (crt0 startup,
+# C programs (sw/test/<name>.c, tb/c_*.c): compiled with the runtime in sw/rt/ (crt0 startup,
 # link.ld memory layout, soc.h + runtime.c library) and linked with libgcc,
 # which supplies multiply/divide on RV32I. No C library: -ffreestanding.
-CFLAGS := -march=rv32i_zicsr -mabi=ilp32 -O2 -ffreestanding -nostdlib -nostartfiles \
+# -g: debug info, for GDB (source lines, variables). It is only in ELF sections
+# objcopy leaves out, so every image is byte-identical with or without it.
+CFLAGS := -march=rv32i_zicsr -mabi=ilp32 -O2 -g -ffreestanding -nostdlib -nostartfiles \
           -Wall -Wextra -Wshadow -Isw/rt
 # Code and data share one RAM with no protection, so its single segment really is
 # read-write-execute; the linker's warning about that is expected here.
@@ -78,28 +80,36 @@ define C_TO_HEX
 	od -An -tx4 -v -w4 $(BUILD)/$*.bin | awk '{print $$1}' > $@
 	$(HEX_LANES)
 endef
-$(BUILD)/%.hex: sw/%.c $(RT) sw/rt/soc.h sw/rt/link.ld | $(BUILD)
+$(BUILD)/%.hex: sw/test/%.c $(RT) sw/rt/soc.h sw/rt/link.ld | $(BUILD)
 	$(C_TO_HEX)
 $(BUILD)/%.hex: tb/%.c $(RT) sw/rt/soc.h sw/rt/link.ld | $(BUILD)
 	$(C_TO_HEX)
 
-# The bootloader (sw/boot.c) owns RAM below LOAD_ORIGIN; the programs it loads
+# The bootloader (sw/boot/boot.c) owns RAM below LOAD_ORIGIN; the programs it loads
 # are linked to start there. It is built like any program (build/boot.hex, the
 # image for `make fpga ... PROG=boot`), except: its stack starts at LOAD_ORIGIN
 # (inside its own space, below anything it loads), it needs little of it, and it
-# links crt0 alone (runtime.c's printf would not fit; without trap.S its mtvec
-# stays 0, see crt0.S).
-LOAD_ORIGIN := 0x800
-$(BUILD)/boot.hex: RT     := sw/rt/crt0.S
+# links crt0 and the GDB stub only (runtime.c's printf would not fit; without
+# trap.S its own mtvec stays 0, see crt0.S).
+LOAD_ORIGIN := 0x2000
+BOOT_RT     := sw/rt/crt0.S sw/boot/gdbstub.c sw/boot/gdbtrap.S
+$(BUILD)/boot.hex: $(BUILD)/%.hex: sw/boot/%.c $(RT) sw/rt/soc.h sw/rt/link.ld | $(BUILD)
+	$(C_TO_HEX)
+$(BUILD)/boot.hex: RT     := $(BOOT_RT)
+$(BUILD)/boot.hex: sw/boot/gdbstub.c sw/boot/gdbtrap.S sw/boot/gdbstub.h
+# --no-relax-gp: __load_addr is an absolute symbol near gp, and the linker turned
+# its address into a gp-relative addi in an early pass that later relaxation put
+# out of range ("relocation truncated to fit", at 0x2000; crt0.S's la sp is the
+# same trap). Without gp relaxation globals cost a lui more: the room is there.
 BOOT_LDSYMS := -Wl,--defsym=STACK_TOP=$(LOAD_ORIGIN) -Wl,--defsym=STACK_MIN=512 \
-               -Wl,--defsym=__load_addr=$(LOAD_ORIGIN)
+               -Wl,--defsym=__load_addr=$(LOAD_ORIGIN) -Wl,--no-relax-gp
 $(BUILD)/boot.hex: LDSYMS := $(BOOT_LDSYMS)
 
 # The simulation's bootloader (tb/boot_tb.v): the same, except that after reset it
 # waits 2000 polls for a new program instead of ~1 s (25M cycles: minutes of sim).
-$(BUILD)/boot_sim.hex: sw/boot.c sw/rt/crt0.S sw/rt/soc.h sw/rt/link.ld | $(BUILD)
+$(BUILD)/boot_sim.hex: sw/boot/boot.c $(BOOT_RT) sw/boot/gdbstub.h sw/rt/soc.h sw/rt/link.ld | $(BUILD)
 	$(RISCV)-gcc $(CFLAGS) -DWAIT_POLLS=2000 -T sw/rt/link.ld $(LDFLAGS) $(BOOT_LDSYMS) \
-	    -o $(BUILD)/boot_sim.elf sw/rt/crt0.S $< -lgcc
+	    -o $(BUILD)/boot_sim.elf $(BOOT_RT) $< -lgcc
 	$(RISCV)-objcopy -O binary $(BUILD)/boot_sim.elf $(BUILD)/boot_sim.bin
 	od -An -tx4 -v -w4 $(BUILD)/boot_sim.bin | awk '{print $$1}' > $@
 	$(HEX_LANES)
@@ -111,15 +121,50 @@ define C_TO_LOAD
 	    -o $(BUILD)/load/$*.elf $(RT) $< -lgcc
 	$(RISCV)-objcopy -O binary $(BUILD)/load/$*.elf $@
 endef
-$(BUILD)/load/%.bin: sw/%.c $(RT) sw/rt/soc.h sw/rt/link.ld | $(BUILD)/load
+$(BUILD)/load/%.bin: sw/test/%.c $(RT) sw/rt/soc.h sw/rt/link.ld | $(BUILD)/load
 	$(C_TO_LOAD)
 $(BUILD)/load/%.bin: tb/%.c $(RT) sw/rt/soc.h sw/rt/link.ld | $(BUILD)/load
 	$(C_TO_LOAD)
+# gdb_tb's program: crt0 and trap.S only (it defines its own trap_handler), so it
+# is small enough to send through GDB's M packets quickly.
+$(BUILD)/load/gdb_prog.bin: RT := sw/rt/crt0.S sw/rt/trap.S
 $(BUILD)/load/%.bytes: $(BUILD)/load/%.bin
 	od -An -tx1 -v -w1 $< | awk '{print $$1}' > $@
 $(BUILD)/load:
 	@mkdir -p $@
 .PRECIOUS: $(BUILD)/load/%.bin              # make load sends it: not an intermediate
+
+# A program built for GDB (make gdb): linked at LOAD_ORIGIN like make load's,
+# but -Og (each variable where the debug info says it is: at -O2 GDB can show a
+# loop variable a step behind) and SOC_GDB_IO: its console goes through GDB
+# (soc.h, runtime.c, sw/boot/gdbstub.c's File-I/O). Its own directory, build/gdb/.
+GDB_CFLAGS := $(subst -O2,-Og,$(CFLAGS)) -DSOC_GDB_IO
+define C_TO_GDB
+	$(RISCV)-gcc $(GDB_CFLAGS) -T sw/rt/link.ld $(LDFLAGS) -Wl,--defsym=PROG_ORIGIN=$(LOAD_ORIGIN) \
+	    -o $@ $(RT) $< -lgcc
+endef
+$(BUILD)/gdb/%.elf: sw/test/%.c $(RT) sw/rt/soc.h sw/rt/link.ld | $(BUILD)/gdb
+	$(C_TO_GDB)
+$(BUILD)/gdb/%.elf: tb/%.c $(RT) sw/rt/soc.h sw/rt/link.ld | $(BUILD)/gdb
+	$(C_TO_GDB)
+$(BUILD)/gdb/%.bytes: $(BUILD)/gdb/%.elf      # for a testbench to send (gdb_tb)
+	$(RISCV)-objcopy -O binary $< $(BUILD)/gdb/$*.bin
+	od -An -tx1 -v -w1 $(BUILD)/gdb/$*.bin | awk '{print $$1}' > $@
+# gdb_tb's: only the runtime functions it calls, so that it is quick to send in sim
+$(BUILD)/gdb/gdb_io.elf: GDB_CFLAGS += -ffunction-sections -fdata-sections -Wl,--gc-sections
+$(BUILD)/gdb:
+	@mkdir -p $@
+.PRECIOUS: $(BUILD)/gdb/%.elf
+
+# Debug a program on the board: make gdb PROG=<prog> [PORT=...] [NOW=1]
+# Waits for the bootloader (press KEY[0]; NOW=1: it is already waiting) and
+# makes it stay (no rerun of the last program), then starts GDB connected to
+# it, with the program loaded and stopped at its first instruction. Then e.g.
+# break main, continue, next, step, print, info locals, bt; quit (kills it).
+gdb: $(BUILD)/gdb/$(PROG).elf
+	@python3 tools/load.py $(PORT) --hold $(if $(NOW),--now)
+	@gdb-multiarch -q -ex "set serial baud 115200" -ex "target remote $(PORT)" -ex load $<
+.PHONY: gdb
 
 # Disassemble a test program, to read alongside the waveform.
 dis: $(BUILD)/$(PROG).hex
@@ -128,7 +173,9 @@ dis: $(BUILD)/$(PROG).hex
 
 .PHONY: sim wave trace clean
 BOOT_SIM := $(BUILD)/boot_sim.hex $(BUILD)/load/c_basics.bytes $(BUILD)/load/primes.bytes
-sim: $(BUILD)/$(MOD).vvp $(if $(filter soc,$(MOD)),$(PROG_HEX)) $(if $(filter boot,$(MOD)),$(BOOT_SIM))
+sim: $(BUILD)/$(MOD).vvp $(if $(filter soc,$(MOD)),$(PROG_HEX)) $(if $(filter boot,$(MOD)),$(BOOT_SIM)) \
+     $(if $(filter gdb,$(MOD)),$(BUILD)/boot_sim.hex $(BUILD)/load/gdb_prog.bytes \
+                               $(BUILD)/gdb/gdb_io.bytes)
 	@vvp $<
 
 wave: sim
@@ -139,7 +186,7 @@ trace:
 	@$(MAKE) -s --no-print-directory MOD=soc $(BUILD)/soc.vvp $(PROG_HEX)
 	@vvp $(BUILD)/soc.vvp +trace=$(PROG)$(if $(filter-out 0,$(LAT)),@$(LAT)) | python3 tb/annotate.py $(BUILD)/$(PROG).elf
 
-# Run one program (sw/<PROG>.c, sw/<PROG>.S or tb/<PROG>.S) on a single SoC.
+# Run one program (sw/test/<PROG>.c|.S, or tb/) on a single SoC.
 #   make run PROG=count [LAT=3] [TRACE=1] [SYNC=1]   (SYNC=1: clocked RAM, ram_sync)
 RUN_SRCS := $(wildcard rtl/*.v) tb/tb_lib.v tb/run_tb.v
 run: $(BUILD)/$(PROG).hex
@@ -154,7 +201,7 @@ run: $(BUILD)/$(PROG).hex
 	    $(if $(TRACE),| python3 tb/annotate.py --all $(BUILD)/$(PROG).elf)
 .PHONY: run
 
-# Send a program to the bootloader on the board (sw/boot.c, built into the FPGA
+# Send a program to the bootloader on the board (sw/boot/boot.c, built into the FPGA
 # with `make fpga BOARD=de10-lite TOP=soc PROG=boot`), then talk to it.
 #   make load PROG=talk [PORT=/dev/ttyUSB0] [NOW=1: the bootloader is already waiting]
 PORT ?= /dev/ttyUSB0
@@ -173,7 +220,8 @@ $(BUILD)/$(MOD).vvp: $(SRCS) | $(BUILD)
 #   make fpga     BOARD=de10-lite TOP=blinky   # synthesise, fit, report
 #   make program  BOARD=de10-lite TOP=blinky   # load it into the FPGA (until power-off)
 # TOP=soc runs a program, built into the bitstream as the RAM's contents:
-#   make fpga BOARD=de10-lite TOP=soc PROG=primes   (PROG: sw/ or tb/, default primes)
+#   make fpga BOARD=de10-lite TOP=soc PROG=primes   (PROG: sw/test/ or tb/, default primes;
+#                                                    PROG=boot: the bootloader, sw/boot/boot.c)
 # Each program gets its own Quartus directory, build/<BOARD>/soc-<PROG>/, so
 # switching programs never reuses a bitstream built for another one. Its
 # testbench always runs primes, whose answer it knows.

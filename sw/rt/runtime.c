@@ -277,3 +277,81 @@ __attribute__((weak)) void trap_handler(struct trap_frame *f)
 {
     trap_report(f);
 }
+
+#ifdef SOC_GDB_IO
+// ---- the console of a program built for GDB (make gdb) ----
+// Under GDB the serial line carries GDB's packets: a byte printed would be lost
+// among them (GDB skips what is not a packet), a byte read would be taken from
+// GDB. So the program asks the GDB stub with an ecall, as a program asks its
+// kernel: a7 = the call (Linux's numbers), a0..a2 its arguments, a0 the result.
+// The stub has GDB do it on its own console (sw/boot/gdbstub.c: File-I/O).
+// "Under GDB" = mtvec is not this program's own trap_entry: crt0 installs it
+// unless the stub already owns the traps. Without GDB this build uses the
+// serial line as any other.
+
+#define SYS_READ   63
+#define SYS_WRITE  64
+#define SYS_EXIT   93
+
+static int under_gdb(void)
+{
+    return csr_read(mtvec) != (uint32_t)trap_entry;
+}
+
+static int32_t sys(uint32_t call, uint32_t x, uint32_t y, uint32_t z)
+{
+    register uint32_t a7 __asm__("a7") = call;
+    register uint32_t a0 __asm__("a0") = x;
+    register uint32_t a1 __asm__("a1") = y;
+    register uint32_t a2 __asm__("a2") = z;
+    __asm__ __volatile__ ("ecall" : "+r"(a0) : "r"(a7), "r"(a1), "r"(a2) : "memory");
+    return (int32_t)a0;
+}
+
+// Output waits here until a '\n' or a full buffer: one request a line, as
+// stdout is line-buffered on a terminal, not one a character.
+static char line[80];
+static uint32_t line_n;
+
+static void flush(void)
+{
+    for (uint32_t i = 0; i < line_n; ) {
+        int32_t r = sys(SYS_WRITE, 1, (uint32_t)line + i, line_n - i);
+        if (r <= 0)
+            break;                      // GDB could not write it: drop the rest
+        i += (uint32_t)r;
+    }
+    line_n = 0;
+}
+
+void putchar(int c)
+{
+    if (!under_gdb()) {
+        uart_putchar(c);
+        return;
+    }
+    line[line_n++] = (char)c;
+    if (c == '\n' || line_n == sizeof line)
+        flush();
+}
+
+int getchar(void)
+{
+    if (!under_gdb())
+        return uart_getchar();
+    flush();                            // a prompt shows before the program waits
+    unsigned char c;
+    return sys(SYS_READ, 0, (uint32_t)&c, 1) == 1 ? c : -1;
+}
+
+void exit(int code)
+{
+    if (under_gdb()) {
+        flush();
+        EXIT = (uint32_t)code;          // the board's displays show it all the same
+        sys(SYS_EXIT, (uint32_t)code, 0, 0);    // does not come back
+    }
+    EXIT = (uint32_t)code;
+    for (;;) { }
+}
+#endif

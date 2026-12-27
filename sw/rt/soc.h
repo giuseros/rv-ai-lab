@@ -39,17 +39,21 @@
 // The character also goes out of the serial line. The line is slow, so a
 // store that finds it still sending the previous character waits (the CPU
 // stalls) until it is free: printing costs time, but nothing is ever lost.
-static inline void putchar(int c) { CONSOLE = (uint8_t)c; }
+static inline void uart_putchar(int c) { CONSOLE = (uint8_t)c; }
 
 // Wait for a byte from the serial line and return it (0..255). One load both
 // asks and takes: RX_DATA is negative while nothing has arrived. Unlike the
 // standard getchar there is no EOF: it waits for as long as it takes.
-static inline int getchar(void)
+static inline int uart_getchar(void)
 {
     int32_t c;
     do c = RX_DATA; while (c < 0);
     return (int)c;
 }
+
+#ifndef SOC_GDB_IO
+static inline void putchar(int c) { uart_putchar(c); }
+static inline int getchar(void) { return uart_getchar(); }
 
 // End the program now (returning from main does the same). The store waits
 // until the serial line has sent everything printed.
@@ -58,6 +62,15 @@ static inline __attribute__((noreturn)) void exit(int code)
     EXIT = (uint32_t)code;
     for (;;) { }        // the testbench stops here; real hardware would idle
 }
+#else
+// Built for GDB (make gdb): under GDB the serial line carries GDB's packets, so
+// the console goes through GDB instead (runtime.c); without GDB, the line.
+// Output is line-buffered (sent at each '\n'), getchar may return -1 (EOF on
+// GDB's console), exit tells GDB the program has ended.
+void putchar(int c);
+int getchar(void);
+__attribute__((noreturn)) void exit(int code);
+#endif
 
 // ---- CSRs: the counters (rtl/csr.v) ----
 // A CSR is reached only through its own instructions, never by a load or a

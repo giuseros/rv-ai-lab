@@ -1,9 +1,9 @@
-// boot_tb.v — the bootloader (sw/boot.c) receiving a program over the serial line.
+// boot_tb.v — the bootloader (sw/boot/boot.c) receiving a program over the serial line.
 // Run: make sim MOD=boot      (builds build/boot_sim.hex and build/load/*.bytes)
 //
 // Each SoC starts with the bootloader as its RAM image, as the board does, and
 // the testbench plays the PC (uart_driver, tb_lib.v). It runs build/boot_sim.hex:
-// sw/boot.c with a short wait after reset (2000 polls, not ~1 s), else the same.
+// sw/boot/boot.c with a short wait after reset (2000 polls, not ~1 s), else the same.
 //   0. power-on: the RAM is garbage (RAM_FILL), so there is no valid record of a
 //      last program: nothing is rerun, and nothing printed. One SoC fills with
 //      0xDEADBEEF, the other with 0x00000123: there the record's length looks
@@ -15,10 +15,10 @@
 //   2. a frame whose length is impossible        -> "boot: bad length"
 //   3. a 64-byte frame with a wrong CRC          -> "boot: bad checksum"
 //   4. a 64-byte frame, one byte with stop bit 0 -> "boot: bytes lost"
-//   5. c_basics linked at 0x800, correct CRC     -> "boot: ok", then c_basics
+//   5. c_basics linked at 0x2000, correct CRC     -> "boot: ok", then c_basics
 //      runs and checks itself: exit code 0. It uses a jump table, function
 //      pointers and .data, so it only passes if every absolute address in it
-//      is right at 0x800: the image landed intact, where it was linked.
+//      is right at 0x2000: the image landed intact, where it was linked.
 // Then resets, as KEY[0] does:
 //   6. nothing sent: c_basics changed its own .data while it ran (data_word +=
 //      7), so the RAM no longer matches its CRC -> "boot: last program changed,
@@ -53,7 +53,7 @@ module boot_check #(
     wire        cv, ev, tx, rx;
     wire [7:0]  ch;
     wire [31:0] code;
-    soc #(.WORDS(4096), .HEXFILE("build/boot_sim.hex"), .SYNC_RAM(SYNC),
+    soc #(.WORDS(8192), .HEXFILE("build/boot_sim.hex"), .SYNC_RAM(SYNC),
           .RAM_LATENCY(LAT), .IO_LATENCY(LAT), .RAM_FILL(FILL),
           .CLK_HZ(100_000_000), .BAUD(BAUD)) dut (
         .clk(clk), .rst(rst), .serial_rx(rx),
@@ -101,10 +101,10 @@ module boot_check #(
     task load_image(input [8*40:1] file);
         integer j;
     begin
-        for (j = 0; j < 16384; j = j + 1) img[j] = 8'bx;
+        for (j = 0; j < 32768; j = j + 1) img[j] = 8'bx;
         $readmemh(file, img);
         len = 0;
-        while (len < 16384 && img[len] !== 8'bx) len = len + 1;
+        while (len < 32768 && img[len] !== 8'bx) len = len + 1;
     end
     endtask
 

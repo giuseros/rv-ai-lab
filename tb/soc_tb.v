@@ -304,12 +304,12 @@ module soc_tb;
         .char_valid(l3_hello_cv), .char_data(l3_hello_ch),
         .exit_valid(l3_hello_ev), .exit_code(l3_hello_code));
 
-    // c_basics: compiled C, full 16 KiB, RAM outside the image filled with garbage
+    // c_basics: compiled C, full 32 KiB, RAM outside the image filled with garbage
     wire        c_cb_cv, c_cb_ev;
     wire [7:0]  c_cb_ch;
     wire [31:0] c_cb_code;
     wire        c_cb_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_basics.hex"), .RAM_LATENCY(0), .IO_LATENCY(0),
+    soc #(.WORDS(8192), .HEXFILE("build/c_basics.hex"), .RAM_LATENCY(0), .IO_LATENCY(0),
           .RAM_FILL(32'hDEAD_BEEF)) c_cb (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(c_cb_cv), .char_data(c_cb_ch),
@@ -322,7 +322,7 @@ module soc_tb;
     wire [7:0]  l1_cb_ch;
     wire [31:0] l1_cb_code;
     wire        l1_cb_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_basics.hex"), .RAM_LATENCY(1), .IO_LATENCY(1),
+    soc #(.WORDS(8192), .HEXFILE("build/c_basics.hex"), .RAM_LATENCY(1), .IO_LATENCY(1),
           .RAM_FILL(32'hDEAD_BEEF)) l1_cb (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(l1_cb_cv), .char_data(l1_cb_ch),
@@ -335,7 +335,7 @@ module soc_tb;
     wire [7:0]  l3_cb_ch;
     wire [31:0] l3_cb_code;
     wire        l3_cb_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_basics.hex"), .RAM_LATENCY(3), .IO_LATENCY(3),
+    soc #(.WORDS(8192), .HEXFILE("build/c_basics.hex"), .RAM_LATENCY(3), .IO_LATENCY(3),
           .RAM_FILL(32'hDEAD_BEEF)) l3_cb (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(l3_cb_cv), .char_data(l3_cb_ch),
@@ -350,7 +350,7 @@ module soc_tb;
     wire [7:0]  c_rx_ch;
     wire [31:0] c_rx_code;
     wire        c_rx_tx, c_rx_line;
-    soc #(.WORDS(4096), .HEXFILE("build/c_rx.hex"), .RAM_LATENCY(0), .IO_LATENCY(0),
+    soc #(.WORDS(8192), .HEXFILE("build/c_rx.hex"), .RAM_LATENCY(0), .IO_LATENCY(0),
           .RAM_FILL(32'hDEAD_BEEF)) c_rx (
         .clk(clk), .rst(rst), .serial_rx(c_rx_line),
         .char_valid(c_rx_cv), .char_data(c_rx_ch),
@@ -365,7 +365,7 @@ module soc_tb;
     wire [7:0]  l1_rx_ch;
     wire [31:0] l1_rx_code;
     wire        l1_rx_tx, l1_rx_line;
-    soc #(.WORDS(4096), .HEXFILE("build/c_rx.hex"), .RAM_LATENCY(1), .IO_LATENCY(1),
+    soc #(.WORDS(8192), .HEXFILE("build/c_rx.hex"), .RAM_LATENCY(1), .IO_LATENCY(1),
           .RAM_FILL(32'hDEAD_BEEF)) l1_rx (
         .clk(clk), .rst(rst), .serial_rx(l1_rx_line),
         .char_valid(l1_rx_cv), .char_data(l1_rx_ch),
@@ -380,7 +380,7 @@ module soc_tb;
     wire [7:0]  l3_rx_ch;
     wire [31:0] l3_rx_code;
     wire        l3_rx_tx, l3_rx_line;
-    soc #(.WORDS(4096), .HEXFILE("build/c_rx.hex"), .RAM_LATENCY(3), .IO_LATENCY(3),
+    soc #(.WORDS(8192), .HEXFILE("build/c_rx.hex"), .RAM_LATENCY(3), .IO_LATENCY(3),
           .RAM_FILL(32'hDEAD_BEEF)) l3_rx (
         .clk(clk), .rst(rst), .serial_rx(l3_rx_line),
         .char_valid(l3_rx_cv), .char_data(l3_rx_ch),
@@ -421,7 +421,7 @@ module soc_tb;
     wire [7:0]  sr_cb_ch;
     wire [31:0] sr_cb_code;
     wire        sr_cb_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_basics.hex"), .SYNC_RAM(1),
+    soc #(.WORDS(8192), .HEXFILE("build/c_basics.hex"), .SYNC_RAM(1),
           .RAM_FILL(32'hDEAD_BEEF)) sr_cb (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(sr_cb_cv), .char_data(sr_cb_ch),
@@ -434,7 +434,7 @@ module soc_tb;
     wire [7:0]  sr_rx_ch;
     wire [31:0] sr_rx_code;
     wire        sr_rx_tx, sr_rx_line;
-    soc #(.WORDS(4096), .HEXFILE("build/c_rx.hex"), .SYNC_RAM(1),
+    soc #(.WORDS(8192), .HEXFILE("build/c_rx.hex"), .SYNC_RAM(1),
           .RAM_FILL(32'hDEAD_BEEF)) sr_rx (
         .clk(clk), .rst(rst), .serial_rx(sr_rx_line),
         .char_valid(sr_rx_cv), .char_data(sr_rx_ch),
@@ -516,7 +516,7 @@ module soc_tb;
     wire [7:0]  c_ct_ch;
     wire [31:0] c_ct_code;
     wire        c_ct_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_counters.hex"), .RAM_LATENCY(0), .IO_LATENCY(0),
+    soc #(.WORDS(8192), .HEXFILE("build/c_counters.hex"), .RAM_LATENCY(0), .IO_LATENCY(0),
           .RAM_FILL(32'hDEAD_BEEF)) c_ct (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(c_ct_cv), .char_data(c_ct_ch),
@@ -529,7 +529,7 @@ module soc_tb;
     wire [7:0]  l1_ct_ch;
     wire [31:0] l1_ct_code;
     wire        l1_ct_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_counters.hex"), .RAM_LATENCY(1), .IO_LATENCY(1),
+    soc #(.WORDS(8192), .HEXFILE("build/c_counters.hex"), .RAM_LATENCY(1), .IO_LATENCY(1),
           .RAM_FILL(32'hDEAD_BEEF)) l1_ct (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(l1_ct_cv), .char_data(l1_ct_ch),
@@ -542,7 +542,7 @@ module soc_tb;
     wire [7:0]  l3_ct_ch;
     wire [31:0] l3_ct_code;
     wire        l3_ct_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_counters.hex"), .RAM_LATENCY(3), .IO_LATENCY(3),
+    soc #(.WORDS(8192), .HEXFILE("build/c_counters.hex"), .RAM_LATENCY(3), .IO_LATENCY(3),
           .RAM_FILL(32'hDEAD_BEEF)) l3_ct (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(l3_ct_cv), .char_data(l3_ct_ch),
@@ -555,7 +555,7 @@ module soc_tb;
     wire [7:0]  sr_ct_ch;
     wire [31:0] sr_ct_code;
     wire        sr_ct_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_counters.hex"), .SYNC_RAM(1),
+    soc #(.WORDS(8192), .HEXFILE("build/c_counters.hex"), .SYNC_RAM(1),
           .RAM_FILL(32'hDEAD_BEEF)) sr_ct (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(sr_ct_cv), .char_data(sr_ct_ch),
@@ -570,7 +570,7 @@ module soc_tb;
     wire [7:0]  c_rt_ch;
     wire [31:0] c_rt_code;
     wire        c_rt_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_trap.hex"), .RAM_LATENCY(0), .IO_LATENCY(0),
+    soc #(.WORDS(8192), .HEXFILE("build/c_trap.hex"), .RAM_LATENCY(0), .IO_LATENCY(0),
           .RAM_FILL(32'hDEAD_BEEF)) c_rt (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(c_rt_cv), .char_data(c_rt_ch),
@@ -583,7 +583,7 @@ module soc_tb;
     wire [7:0]  l1_rt_ch;
     wire [31:0] l1_rt_code;
     wire        l1_rt_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_trap.hex"), .RAM_LATENCY(1), .IO_LATENCY(1),
+    soc #(.WORDS(8192), .HEXFILE("build/c_trap.hex"), .RAM_LATENCY(1), .IO_LATENCY(1),
           .RAM_FILL(32'hDEAD_BEEF)) l1_rt (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(l1_rt_cv), .char_data(l1_rt_ch),
@@ -596,7 +596,7 @@ module soc_tb;
     wire [7:0]  l3_rt_ch;
     wire [31:0] l3_rt_code;
     wire        l3_rt_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_trap.hex"), .RAM_LATENCY(3), .IO_LATENCY(3),
+    soc #(.WORDS(8192), .HEXFILE("build/c_trap.hex"), .RAM_LATENCY(3), .IO_LATENCY(3),
           .RAM_FILL(32'hDEAD_BEEF)) l3_rt (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(l3_rt_cv), .char_data(l3_rt_ch),
@@ -609,7 +609,7 @@ module soc_tb;
     wire [7:0]  sr_rt_ch;
     wire [31:0] sr_rt_code;
     wire        sr_rt_tx;
-    soc #(.WORDS(4096), .HEXFILE("build/c_trap.hex"), .SYNC_RAM(1),
+    soc #(.WORDS(8192), .HEXFILE("build/c_trap.hex"), .SYNC_RAM(1),
           .RAM_FILL(32'hDEAD_BEEF)) sr_rt (
         .clk(clk), .rst(rst), .serial_rx(1'b1),
         .char_valid(sr_rt_cv), .char_data(sr_rt_ch),

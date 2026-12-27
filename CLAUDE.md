@@ -42,8 +42,10 @@ rtl/<mod>.v      RTL                          rtl/*.vh   shared `define headers
 tb/<mod>_tb.v    self-checking testbench      tb/p_*.S   regression programs (soc_tb)
 tb/tb_lib.v      console_sink, retire_log,    tb/c_*.c   C regression programs (soc_tb)
                  uart_monitor / uart_driver (the PC's receiving / sending end of a serial line)
-tb/run_tb.v      runs any one program         sw/        programs to run (make run)
-sw/rt/           C runtime: crt0.S, trap.S, link.ld, soc.h, runtime.c   sw/boot.c  the bootloader
+tb/run_tb.v      runs any one program         sw/test/   programs to run (make run, make load)
+sw/rt/           C runtime: crt0.S, trap.S, link.ld, soc.h, runtime.c
+sw/boot/         the bootloader (boot.c), in the bitstream, + its GDB stub (gdbstub.c,
+                 gdbstub.h, gdbtrap.S)
 tools/           host-side scripts: load.py (send a program to the bootloader, then a
                  terminal; standard library only, no pyserial)
 boards/<board>/  one folder per FPGA board: <top>_top.v + <top>_top_tb.v (blinky = smoke
@@ -58,7 +60,7 @@ build/           generated artifacts (gitignored); Quartus runs in build/<board>
 make sim  MOD=<mod>        # compile rtl/<mod>.v + tb/tb_lib.v + tb/<mod>_tb.v, run, check
                            #   (plus the submodules listed in the Makefile's DEPS_<mod>)
 make wave MOD=<mod>        # same, then open build/<mod>.vcd in gtkwave
-make run   PROG=<prog>     # run sw/<prog>.c|.S (or tb/): console output, exit code, CPI
+make run   PROG=<prog>     # run sw/test/<prog>.c|.S (or tb/): console output, exit code, CPI
                            #   LAT=1|3 for slow memory, SYNC=1 for the clocked RAM (as on
                            #   an FPGA), TRACE=1 for the retire log
 make build/<prog>.hex      # assemble sw/ or tb/<prog>.S into a $readmemh image
@@ -72,17 +74,23 @@ make fpga     BOARD=<b> TOP=<t>   # Quartus: synthesise, fit, assemble, time; re
 make program  BOARD=<b> TOP=<t>   # load the .sof over JTAG (volatile: gone at power-off)
                                   #   TOP=soc takes PROG=<prog> (default primes): the program
                                   #   is the RAM's initial contents, so a new one = a new build
-make load PROG=<prog>      # send sw/<prog>.c to the board's bootloader (bitstream built
+make load PROG=<prog>      # send sw/test/<prog>.c to the board's bootloader (bitstream built
                            #   with PROG=boot), then a terminal (Ctrl+] quits); PORT=,
                            #   NOW=1 if the bootloader is already waiting (else: KEY[0])
+make gdb  PROG=<prog>      # debug sw/test/<prog>.c on the board: builds it for GDB
+                           #   (build/gdb/, -Og, SOC_GDB_IO), waits for the bootloader
+                           #   (KEY[0]; NOW=1 if waiting), then gdb-multiarch connected
+                           #   and the program loaded
 make sim  MOD=boot         # the bootloader receiving c_basics and primes in sim (~3 min)
+make sim  MOD=gdb          # the bootloader's GDB stub, the testbench playing GDB (~2.5 min)
 make clean
 ```
 `MOD=soc` compiles all of `rtl/*.v`. The `.S -> .hex` rule is `as -march=rv32i_zicsr
 -mabi=ilp32` -> `ld -m elf32lriscv -Ttext=0` -> `objcopy -O binary` -> `od -An -tx4 -v -w4`
 (one little-endian 32-bit word per line), plus `<prog>.hex.b0`..`.b3` (byte i of each
-word, one per line) for `ram_sync`'s byte lanes. C: `gcc -march=rv32i_zicsr -mabi=ilp32 -O2
--ffreestanding -nostdlib -nostartfiles -T sw/rt/link.ld crt0.S trap.S runtime.c prog.c -lgcc` (the bootloader: crt0.S alone)
+word, one per line) for `ram_sync`'s byte lanes. C: `gcc -march=rv32i_zicsr -mabi=ilp32 -O2 -g
+-ffreestanding -nostdlib -nostartfiles -T sw/rt/link.ld crt0.S trap.S runtime.c prog.c -lgcc` (the bootloader: crt0.S +
+its stub; `-g` is only in ELF sections objcopy drops: every image is byte-identical with or without it)
 (`_zicsr` only lets the assembler accept CSR instructions; GCC never emits them itself,
 and every image stayed byte-identical. libgcc supplies mul/div; there is no libc, `soc.h` is the whole library: `printf` and
 `snprintf` (`%d %i %u %x %X %c %s %p %%`, `-`/`0` flags, width, `ll`; no `%f`, no
@@ -182,8 +190,9 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
   (it retires): PC <- `mepc`, MIE <- MPIE, MPIE <- 1. A handler continuing after the
   trapping instruction adds 4 to `mepc`. Trap beats `mret` beats a CSR write. Misaligned
   accesses trap rather than being split: GCC never emits them, so they are bugs.
-- **Traps in the C runtime.** crt0 first sets `mtvec` = `trap_entry` (a weak symbol:
-  the bootloader links crt0 without `trap.S`, so its `mtvec` stays 0) and zeroes all 31
+- **Traps in the C runtime.** crt0 first sets `mtvec` = `trap_entry` if `mtvec` is 0
+  (else the GDB stub owns traps: the program is being debugged; a weak symbol: the
+  bootloader links crt0 without `trap.S`, so its `mtvec` stays 0) and zeroes all 31
   registers (a trap report prints them all; `tp` is never written by C, and in sim a
   never-written register is X). `trap.S` saves every register into a 144-byte frame on
   the program's own stack (`soc.h`'s `struct trap_frame`: `x[32]`, `pc`, `cause`, `tval`,
@@ -227,8 +236,8 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
     device reads can have side effects and slow targets/caches must not see fake reads.
   - `d_ready` is in from day one: the single-cycle CPU stalls (holds PC, suppresses the
     register write) until ready. A slow-RAM test must exercise that path.
-  - Memory map, decoded on `addr[31:28]`: `0` -> RAM (`0x0000_0000`-`0x0000_3FFF`,
-    partial decode aliases), `1` -> I/O: `0x1000_0000` console (store a byte = print),
+  - Memory map, decoded on `addr[31:28]`: `0` -> RAM (`0x0000_0000`-`0x0000_7FFF`,
+    32 KiB since the GDB stub, 16 before; partial decode aliases), `1` -> I/O: `0x1000_0000` console (store a byte = print),
     `0x1000_0004` exit (store a word = end sim with that code); since Phase 3 also
     `0x1000_0008`/`0x1000_000C`, the receiver's RX_DATA/RX_STAT. Unmapped: stores
     dropped, loads return 0 (no traps yet).
@@ -262,7 +271,7 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
     **Clocked RAM: done in sim** (`ram_sync`, see Design decisions); every program passes
     on it with an identical retire log. Quartus synthesis of `soc` with `SYNC_RAM=1`:
     3,769 LEs, 1,094 registers (1,024 are the register file), 4 initialised M9K RAMs.
-    **DE10-Lite SoC: done, verified on the board** (`soc_top`): `sw/primes.c` prints over
+    **DE10-Lite SoC: done, verified on the board** (`soc_top`): `sw/test/primes.c` prints over
     the UART, byte-identical to simulation, and its exit code shows on HEX5..0 (`01295F`);
     KEY[0] reruns it (RAM is not reloaded: crt0 re-zeroes .bss, initialised globals keep
     their last values). The single-cycle core makes only ~40 MHz (slow corner): its
@@ -298,13 +307,14 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
     `UART_RX`. `console_tb` (159 checks, depth 16 and 2, sweeps
     with the FIFO full); `soc.h` `getchar()`; `tb/c_rx.c` reads what `soc_tb`'s typist
     types: getchar, RX_STAT polling, an `addi` = RX_DATA's address takes nothing, a
-    17-byte flood (16 kept), a framing error. **On the board: done, verified**: `sw/talk.c`
+    17-byte flood (16 kept), a framing error. **On the board: done, verified**: `sw/test/talk.c`
     (echo with Backspace, each line back reversed, `quit` -> lines typed on the displays;
     3,296 LEs, Fmax 30.4 MHz slow corner, at 25 MHz).
-    **Bootloader: done, verified on the board** (`sw/boot.c`, ~1.1 KB; `make load` sent
+    **Bootloader: done, verified on the board** (`sw/boot/boot.c`, ~1.1 KB; `make load` sent
     `primes`, 6.8 KB, in ~0.6 s; KEY[0] reruns it, `c_basics` is refused). Layout A: the CPU starts at 0, so the bootloader owns
-    `0x000`-`0x7FF` (its stack grows down from `0x800`) and loaded programs are linked
-    at `LOAD_ORIGIN` = `0x800` (Makefile; first `0x400`, outgrown by the rerun code).
+    `0x0000`-`0x1FFF` (its stack grows down from `0x2000`) and loaded programs are
+    linked at `LOAD_ORIGIN` = `0x2000` (Makefile; first `0x400`, outgrown by the rerun
+    code, then `0x800`, outgrown by the GDB stub: RAM went from 16 to 32 KiB for it).
     `link.ld` takes `PROG_ORIGIN`, `STACK_TOP`, `STACK_MIN` via `--defsym` (defaults =
     the old layout: every other image is byte-identical); the bootloader gets the
     address as the link symbol `__load_addr`. Frame: `"RVLD"`, length (LE), bytes,
@@ -320,14 +330,15 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
     `tb/boot_tb.v` runs `build/boot_sim.hex` (same source, `WAIT_POLLS=2000`): power-on
     garbage reruns nothing (fills `0xDEADBEEF` and `0x00000123`: the latter's length
     looks valid, only the magic stops it), junk, bad length, bad CRC, a bad stop bit,
-    `c_basics` at `0x800` passes its self-checks, reset refuses to rerun it, `primes`
+    `c_basics` at the load origin passes its self-checks, reset refuses to rerun it, `primes`
     sent in the wait runs, reset reruns it, bootloader code untouched. The testbench's
     CRC is its own bit-at-a-time code; `load.py` uses zlib: three implementations agree.
     Mutants 9/9 + 5/5. Lessons: a sender must idle >= 1 bit after a stop bit of 0, or
     `uart_rx` (armed) skips the next start bit and loses sync (the testbench did);
     `link.ld`'s stack-room ASSERT was a difference that wrapped and passed (now a sum);
     crt0's `la sp` must not be relaxed (an early-pass gp-relative relaxation went out of
-    range at `0x800`: "relocation truncated to fit").
+    range at `0x800`: "relocation truncated to fit"); the same happened to the
+    bootloader's `__load_addr` at `0x2000`, so the bootloader links with `--no-relax-gp`.
     Quartus has no Verilog-2005 mode: it parses as `VERILOG_2001`, and
     iverilog `-g2005` stays the strict language check.
   - Memory must read on the clock edge (block RAM): done, `ram_sync` (above).
@@ -348,14 +359,16 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
     RAM with initial contents needs `INTERNAL_FLASH_UPDATE_MODE "SINGLE IMAGE WITH ERAM"`
     (in `build.tcl`): in the default mode the MAX 10 can't initialise RAM. Check a RAM
     with a synthesis-only run first (minutes) and read the map report's RAM Summary
-    (Mode, MIF column) before a full build.
+    (Mode, MIF column) before a full build. Quartus unrolls a constant loop at most
+    5000 times (Error 10106): `ram_lane`'s fill loop at 32 KiB needs 8192, so
+    `build.tcl` sets `VERILOG_CONSTANT_LOOP_LIMIT`.
 - **Phase 4 — the plan, in order** (agreed 2026-11-24):
   1. **Counters and traps.** Zicsr; `cycle`/`instret` (`rdcycle`/`rdinstret`) so the core
      measures itself, on the board too (**counters: done, verified on the board**: `csr.v`, `csr_tb` 4,098
      checks vs a model, 14/16 mutants (1 equivalent, 1 dead `!illegal` removed);
      `control_tb` SYSTEM vectors, 7/7; `tb/p_csr.S` in `soc_tb`; `cpu.v` wiring 10/10;
      `soc.h` helpers + `tb/c_counters.c`: 64-bit reads swept across a carry, 5/6 mutants,
-     the survivor (no `"memory"` clobber) equivalent under GCC 13; `sw/cpi.c` prints
+     the survivor (no `"memory"` clobber) equivalent under GCC 13; `sw/test/cpi.c` prints
      cycles/instructions/CPI per loop: on `ram_sync` a load costs 2 cycles, a store 1,
      a libgcc multiply ~180, a divide ~250; on the DE10-Lite (`make load PROG=cpi`) every
      line matches `make run PROG=cpi SYNC=1` exactly, except printing: 2,168 cycles a
@@ -371,7 +384,7 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
      `mtval = target` for loads is equivalent, a `d_wstrb` gate was dead (the bus masks
      strobes with valid) and removed, and the retire log now prints a store only with
      `valid`). `p_csr`'s illegal section moved to `p_trap`. **On the board: done,
-     verified**: `sw/trap_demo.c` (first with GCC's `interrupt("machine")`, now the
+     verified**: `sw/test/trap_demo.c` (first with GCC's `interrupt("machine")`, now the
      runtime's frame handler; 14 traps + 5 near misses, each checked
      against `auipc`-derived mepc/mtval) prints the same on all four RAMs in sim and on
      the DE10-Lite (`make load PROG=trap_demo`); bootloader bitstream with traps:
@@ -381,13 +394,80 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
      moves sp, a nested ecall from inside the handler, frame contents, then an
      unhandled trap: exit `BAD002` = passed); 16/16 mutants of `trap.S`/`crt0.S` (two
      survived the first version: a handler that left a register alone, or sp, hid
-     a missing restore). It found that the stub must set `gp` itself. `sw/crash.c`
+     a missing restore). It found that the stub must set `gp` itself. `sw/test/crash.c`
      (no handler: the default report, exit `BAD004`). `trap_demo.c` uses the frame now.
      All three print the same in sim and on the board (only addresses shift by the
      load origin). Bootloader 1,212 bytes (was 1,088: mtvec + register zeroing).
   2. **Debugger:** a GDB stub in software (`ebreak` breakpoints planted in RAM, GDB's
      remote protocol over the UART). Try GDB's own software single-step first (the stub
      reports no step); else a hardware step bit, not an instruction decoder in C.
+     GDB 15.1 (`gdb-multiarch`) checked: for RV32 its `g` packet is x0..x31 then pc,
+     exactly the first 132 bytes of `struct trap_frame`, and `software_single_step_p()
+     = 1`. Plan: A protocol, B entry + `load` + continue, C breakpoints/step, D board.
+     **The debugger is done** (A-D below).
+     **A, the protocol: done in sim.** `sw/boot/gdbstub.c` (`gdb_serve(frame, dollar)`), in
+     the bootloader: a `$` while it waits for `RVLD` enters it with registers 0, pc =
+     the load origin. `?` (S05), `g`/`G`, `p`/`P` (0..0x20), `m`/`M` (bytes, `lbu`/`sb`),
+     `qSupported` (PacketSize=200: one 512-byte buffer, the answer built over the
+     command), `D` (OK, returns), `k`; anything else empty, malformed E01. A bad
+     checksum or an overlong packet gets `-`; it resends on GDB's `-`; a `$` instead
+     of GDB's `+` starts the next packet. Bootloader 4,060 bytes + 672 bss.
+     `tb/gdb_tb.v` replays GDB's real handshake (logged from GDB talking to a Python
+     stand-in), then registers, memory, errors, D/k (two SoCs); 27/27 mutants.
+     Bootloader bitstream with 32 KiB: 4,193 LEs, 1,500 registers, 33 M9Ks (4 lanes
+     of 8192 x 8, each with its .mif), Fmax 30.8 MHz slow corner, slack +7.5 ns.
+     **B, running the program: done in sim.** `sw/boot/gdbtrap.S`: under GDB `mtvec` =
+     `gdb_trap_entry`, which saves x1..x31 + mepc into `gdb_frame` (`mscratch` frees
+     t0; the program's stack is never touched), switches to the bootloader's sp/gp
+     and calls `gdb_stop` (stop reply `S<sig>`, GDB's numbering: ebreak 05, illegal
+     04, misaligned load/store/jump target 0a, ecall 0c; `?` repeats it); on
+     continue `gdb_resume` reloads all and `mret`s. `c[addr]`, `C<sig>[;addr]` (signal
+     ignored). From the bootloader (`gdb_start`: registers 0, pc = load origin): c
+     sets `mtvec` and resumes; D/k return to the wait. After a stop: D = OK + the
+     program continues (its next trap stops it again), k = restart the bootloader
+     (`_start`). crt0 installs `trap_entry` only if `mtvec` is 0, and `boot.c` sets
+     `mtvec` = 0 first (after a kill it is still the stub's). Bootloader 4,816 bytes
+     + 676 bss. `gdb_tb` 224 checks: a probe at 0x7000 (G every register, c, it
+     inverts all 31 and stops again: catches a register skipped on either way), one
+     stop per cause, c/C forms and malformed ones, D then a stop, k; then
+     `tb/gdb_prog.c` (own handler, crt0 + trap.S only, 584 bytes) M-loaded and run
+     under GDB (S05, no exit), killed, sent as RVLD (its handler: exit 0x600D03),
+     reset, GDB in the wait, pc + 4, exit 1. 28/29 mutants: the `gp` reload in
+     gdbtrap.S is equivalent (nothing in the bootloader is gp-relative), kept as
+     insurance.
+     **C + D, breakpoints, stepping, on the board: done, verified** (2026-12-27, real
+     gdb-multiarch 15.1 on the DE10-Lite at 115200). Nothing new was needed for C:
+     GDB's `Z0` gets the empty answer, so it plants `ebreak` (`M...:73001000`) itself
+     and restores the instruction at each stop; it steps by planting one after the
+     instruction (it decodes branches) and sending `c` (never `s`): ~8 packets an
+     instruction. `load` 4-5 KB/s. Verified: load, break (file:line, function),
+     continue, next/step (into libgcc's `__modsi3`), finish (+ return value), bt,
+     info locals, print, set var, tbreak, x, disassemble, kill, SIGBUS at the line
+     (`crash`). Caveats: `break 30` right after `load` means crt0.S:30 (the current
+     file): write `file.c:30`; at -O2 a loop variable can show a step behind (the
+     GDB build is -Og); `watch` on a local: "optimized out", and software watchpoints
+     single-step everything. **Console through GDB (File-I/O)**: under GDB the line
+     carries packets, so a program built for GDB (`make gdb`: `build/gdb/`, `-Og -g
+     -DSOC_GDB_IO`; normal builds unchanged, byte-identical) asks with `ecall`, Linux
+     numbers in a7: 64 write -> `Fwrite,fd,buf,len` (GDB reads it with m, prints it,
+     answers `F<n>`), 63 read -> `Fread` (GDB's console; bytes by M), 93 exit ->
+     `W<code & 0xff>` (GDB prints it in octal) and the stub restarts the bootloader.
+     `F<ret>[,errno][,C]`: a0 = ret, continue after the ecall (pc += 4 at the
+     request); `,C` (Ctrl-C during the call) = stop, S02. `runtime.c` (`#ifdef
+     SOC_GDB_IO`): `putchar` line-buffered (80), `getchar` flushes first and
+     returns -1 on EOF, `exit` flushes, stores EXIT, ecalls; "under GDB" = `mtvec !=
+     trap_entry`, else the same build uses the UART. crt0 calls `exit` after main
+     in that build. `soc.h`'s raw ones are `uart_putchar`/`uart_getchar`.
+     `tools/load.py --hold` (make gdb): waits for `boot: ready`, sends one `+` (ends
+     the rerun wait; ignored by the bootloader), so GDB can take its time. Bootloader
+     5,544 bytes + 676 bss. `gdb_tb` 324 checks: + a File-I/O probe at 0x7100 (each
+     request's exact text, F results incl. -1, Ctrl-C, malformed F, W) and
+     `tb/gdb_io.c` (built for GDB, `--gc-sections`, 1,549 bytes) under GDB (lines,
+     partial write, prompt flushed before Fread, EOF, exit flush, W03) and via RVLD
+     (same text on the UART); 25/26 mutants (the asm's `"memory"` clobber is
+     equivalent under GCC 13 -Og, kept). `sw/test/gdb_demo.c`: a bill with a rounding bug to
+     find. Limits: Ctrl-C only during a File-I/O call (else it needs interrupts);
+     GDB's stdin is both commands and the program's input (pipe a script with -x).
   3. **Pipeline** (hazards, forwarding, branch prediction).
   4. **Caches** in front of a slower memory.
   Later: the M extension, a matmul accelerator, more boards.

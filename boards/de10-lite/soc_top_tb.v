@@ -1,5 +1,5 @@
 // soc_top_tb.v — simulate the DE10-Lite SoC top before building it.
-// Run: make fpga-sim BOARD=de10-lite TOP=soc      (runs sw/primes.c)
+// Run: make fpga-sim BOARD=de10-lite TOP=soc      (runs sw/test/primes.c)
 //
 // The testbench is the board plus the PC: it drives the clock and KEY[0], a
 // uart_monitor (tb_lib.v) decodes UART_TX knowing only the baud rate, and the

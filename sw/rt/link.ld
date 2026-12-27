@@ -1,6 +1,6 @@
 /* link.ld — where a C program goes in the rv-ai-lab SoC's memory
  *
- * The SoC has 16 KiB of RAM at address 0 (rtl/soc_map.vh), holding code, data
+ * The SoC has 32 KiB of RAM at address 0 (rtl/soc_map.vh), holding code, data
  * and the stack together. This script tells the linker that, and lays the
  * program out like this:
  *
@@ -10,17 +10,17 @@
  *           .bss     zero-initialised globals (crt0 clears them)
  *           ------   end of the program: free space from here up
  *                    (the heap would grow upward from here, later)
- *   0x4000  stack    starts at the top of RAM and grows downward
+ *   0x8000  stack    starts at the top of RAM and grows downward
  *
  * The whole image, .data included, is placed into RAM by $readmemh before the
  * CPU starts, so unlike a real chip booting from flash there is nothing to copy.
  *
  * Three numbers can be changed from the command line (-Wl,--defsym=NAME=value);
  * the defaults are the layout above:
- *   PROG_ORIGIN  where the program starts (0). The bootloader (sw/boot.c) sits at
- *                0, so programs it loads are linked at 0x800 (make load).
- *   STACK_TOP    where the stack starts (0x4000, the top of RAM). The bootloader
- *                uses 0x800: its stack stays inside its own 2 KiB, below
+ *   PROG_ORIGIN  where the program starts (0). The bootloader (sw/boot/boot.c)
+ *                sits at 0, so programs it loads are linked at 0x2000 (make load).
+ *   STACK_TOP    where the stack starts (0x8000, the top of RAM). The bootloader
+ *                uses 0x2000: its stack stays inside its own 8 KiB, below
  *                anything it loads.
  *   STACK_MIN    the least room the link must leave for the stack (1024 bytes)
  */
@@ -30,7 +30,7 @@ ENTRY(_start)
 
 MEMORY
 {
-    RAM (rwx) : ORIGIN = 0x00000000, LENGTH = 16K
+    RAM (rwx) : ORIGIN = 0x00000000, LENGTH = 32K
 }
 
 SECTIONS

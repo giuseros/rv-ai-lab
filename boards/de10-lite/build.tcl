@@ -37,6 +37,9 @@ set_global_assignment -name INTERNAL_FLASH_UPDATE_MODE "SINGLE IMAGE WITH ERAM"
 # strict checker of the language rules.
 set_global_assignment -name VERILOG_INPUT_VERSION VERILOG_2001
 set_global_assignment -name SEARCH_PATH $root/rtl          ;# for `include "*.vh"
+# ram_lane's initial fill loop runs once per word (8192 for 32 KiB); Quartus
+# stops unrolling a constant loop at 5000 iterations by default (Error 10106).
+set_global_assignment -name VERILOG_CONSTANT_LOOP_LIMIT 65536
 foreach f [lsort [glob $root/rtl/*.v]] {
     set_global_assignment -name VERILOG_FILE $f
 }

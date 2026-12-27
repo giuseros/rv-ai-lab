@@ -4,11 +4,12 @@
 //
 // RAM is shared (layout A):
 //
-//   0x0000  the bootloader: code, data, and its stack, growing down from
-//           0x800 (its link: STACK_TOP = the Makefile's LOAD_ORIGIN)
-//   0x0800  __load_addr: the program it receives, linked to run there
+//   0x0000  the bootloader and its GDB stub (gdbstub.c): code, data, and its
+//           stack, growing down from 0x2000 (its link: STACK_TOP = the
+//           Makefile's LOAD_ORIGIN)
+//   0x2000  __load_addr: the program it receives, linked to run there
 //           (PROG_ORIGIN = LOAD_ORIGIN), with its own .bss and stack above
-//   0x3FFF
+//   0x7FFF
 //
 // so receiving never overwrites the bootloader, and after reset (KEY[0]) the
 // CPU, which starts at 0, is back in the bootloader.
@@ -30,8 +31,8 @@
 //   "RVLD"   4 bytes, the magic: a program follows. Found by sliding a window
 //            over the last 4 bytes received, so whatever came before (typing,
 //            a half-sent frame) is skipped
-//   length   4 bytes, little-endian: 1 .. 0x3800 (the RAM above 0x800)
-//   program  length bytes, stored from 0x800 up
+//   length   4 bytes, little-endian: 1 .. 0x6000 (the RAM above 0x2000)
+//   program  length bytes, stored from 0x2000 up
 //   CRC32    4 bytes, little-endian: the CRC of the program bytes, as zlib's
 //            crc32 (Python: zlib.crc32(data))
 // It answers with one line, then either runs the program or waits for the next
@@ -42,17 +43,27 @@
 //   boot: bytes lost          the receiver dropped a byte or saw a framing error
 // A frame cut short leaves it waiting for the missing bytes: press KEY[0].
 //
+// Or GDB: a '$' while it waits for "RVLD" is the start of a GDB packet (GDB
+// sends nothing else first but a '+', which is ignored). It then answers GDB
+// (gdbstub.c) about a program that has not started yet: every register 0, pc =
+// 0x2000, where GDB's `load` puts it. GDB's continue runs it, with mtvec = the
+// stub's trap entry (gdbtrap.S): every trap it takes stops it and goes back to
+// GDB. Detach before it has run, or kill, and it waits for a frame again.
+// (Typing a '$' by hand gets it there too: KEY[0].)
+//
 // Speed: storing a byte and updating the CRC take a few dozen cycles, and a
 // byte arrives every ~2,170 cycles at 115200 baud and 25 MHz: the line is the
 // limit, ~11 KB/s, about a second for a typical program.
 //
-// It is linked with crt0 only: runtime.c's printf would take most of its 2 KiB.
+// It is linked with crt0, gdbstub.c and gdbtrap.S only: runtime.c's printf
+// would take most of its 8 KiB.
 //
 // WAIT_POLLS: how long "about a second" is, in polls of the receiver. There is no
 // timer yet, so it is a loop count: each poll is ~5 cycles, so 5,000,000 is about
 // a second at 25 MHz. The simulation builds it with a short wait (Makefile).
 
 #include "soc.h"
+#include "gdbstub.h"
 
 // Where programs go: a symbol the link defines (the Makefile's LOAD_ORIGIN, the
 // same number programs are linked at), so the address is written in one place.
@@ -62,7 +73,7 @@ extern volatile uint8_t __load_addr[];
 #define WAIT_POLLS 5000000u
 #endif
 
-#define RAM_END   0x4000u
+#define RAM_END   0x8000u
 #define MAGIC     0x444C5652u           // 'R','V','L','D' read as a little-endian word
 #define LAST_OK   0x5453414Cu           // 'L','A','S','T': the record below is valid
 
@@ -115,6 +126,11 @@ static void run(void)
 
 int main(void)
 {
+    // No program's traps are the stub's until GDB runs one: a program run from
+    // here installs its own handler (crt0 does that only when mtvec is 0).
+    // After a reset it is 0 already, but not when GDB killed a program: the
+    // stub then restarts the bootloader (gdb_stop jumps to crt0's _start).
+    csr_write(mtvec, 0);
     say("\nboot: ready\n");
 
     // A new program within about a second? Otherwise rerun the last one.
@@ -134,8 +150,12 @@ int main(void)
 
     for (;;) {
         uint32_t w = 0;
-        while (w != MAGIC)                              // the last 4 bytes
-            w = (w >> 8) | ((uint32_t)getchar() << 24);
+        while (w != MAGIC) {                            // the last 4 bytes
+            int c = getchar();
+            if (c == '$')                               // GDB (and '$' is in no
+                gdb_start((uint32_t)__load_addr);       // magic: it can stay in w)
+            w = (w >> 8) | ((uint32_t)c << 24);
+        }
 
         uint32_t s = RX_STAT;                           // forget anything before
         RX_STAT = s;                                    // this frame

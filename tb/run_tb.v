@@ -26,7 +26,7 @@ module run_tb;
     // that reads memory it never wrote (an uncleared .bss, say) shows it.
     parameter [31:0] FILL = 32'hDEAD_BEEF;
 
-    localparam WORDS      = 4096;      // the full 16 KiB RAM
+    localparam WORDS      = 8192;      // the full 32 KiB RAM
     localparam MAX_CYCLES = 1000000;
 
     reg clk, rst;

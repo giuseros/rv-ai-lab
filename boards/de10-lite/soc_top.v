@@ -1,7 +1,7 @@
 `timescale 1ns/1ps
 // soc_top.v — the RISC-V SoC on the DE10-Lite: a C program, printf to the serial line.
 //
-// Build and load (PROG = any sw/ or tb/ program; default primes):
+// Build and load (PROG = any sw/test/ or tb/ program; default primes):
 //   make fpga BOARD=de10-lite TOP=soc PROG=primes && make program BOARD=de10-lite TOP=soc PROG=primes
 // On the PC (the adapter wired as for uart_hello_top, see pins.tcl):
 //   stty -F /dev/ttyUSB0 115200 raw -echo clocal && cat /dev/ttyUSB0

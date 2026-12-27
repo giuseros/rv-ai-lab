@@ -4,7 +4,7 @@
 # code assumes more than that, so this sets it up:
 #
 #   0. mtvec = trap_entry      (trap.S: a trap is reported, not a jump to 0),
-#      and every register 0
+#      unless a debugger has it; and every register 0
 #   1. gp, the global pointer  (the linker uses it for short global accesses)
 #   2. sp, the stack pointer   (C keeps return addresses and locals there)
 #   3. .bss is all zeroes      (C promises uninitialised globals start at 0)
@@ -16,14 +16,20 @@
     .section .text.start, "ax"
     .globl _start
 _start:
-    # First, so that a trap anywhere after this is caught. trap_entry is weak:
-    # the bootloader links crt0 without trap.S, and there it is 0, so mtvec
-    # stays 0 (its reset value: a trap restarts the bootloader). lui/addi, an
+    # First, so that a trap anywhere after this is caught. But only if mtvec is
+    # still 0 (its reset value, and the bootloader's: boot.c): otherwise GDB's
+    # stub owns the traps (gdbtrap.S) and the program is being debugged. Its
+    # ebreaks, faults and ecalls then stop it in GDB, not in its own handler.
+    # trap_entry is weak: the bootloader links crt0 without trap.S, and there
+    # it is 0, so mtvec stays 0 (a trap restarts the bootloader). lui/addi, an
     # absolute address, which is 0 when the symbol is absent wherever crt0 runs.
     .weak   trap_entry
+    csrr    t0, mtvec
+    bnez    t0, 9f
     lui     t0, %hi(trap_entry)
     addi    t0, t0, %lo(trap_entry)
     csrw    mtvec, t0
+9:
 
     # Every register to 0. After reset they hold whatever they hold (X in
     # simulation); compiled C writes a register before reading it, but a trap
@@ -59,6 +65,9 @@ _start:
     li      a0, 0                   # main(argc = 0, argv = NULL)
     li      a1, 0
     call    main
+#ifdef SOC_GDB_IO
+    call    exit                    # built for GDB: runtime.c's (output, GDB told)
+#endif
 
     # main returned: its result (a0) is the exit code
     lui     t0, 0x10000             # 0x1000_0000; the exit register is at +4

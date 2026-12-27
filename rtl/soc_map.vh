@@ -6,7 +6,7 @@
 // The bus decodes only addr[31:28], the top 4 bits, into 16 regions of 256 MiB.
 // Within a region the target sees the full address and decodes what it needs.
 //
-//   region 0  0x0000_0000 - 0x0FFF_FFFF   RAM (16 KiB, aliased every 16 KiB)
+//   region 0  0x0000_0000 - 0x0FFF_FFFF   RAM (32 KiB, aliased every 32 KiB)
 //   region 1  0x1000_0000 - 0x1FFF_FFFF   I/O
 //                0x1000_0000  console: store a byte  -> print it (as a testbench event
 //                             and on the serial line; waits while the line is busy)

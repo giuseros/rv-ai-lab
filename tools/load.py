@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""load.py — send a program to the rv-ai-lab bootloader (sw/boot.c), then talk to it.
+"""load.py — send a program to the rv-ai-lab bootloader (sw/boot/boot.c), then talk to it.
 
     make load PROG=talk [PORT=/dev/ttyUSB0]
     python3 tools/load.py /dev/ttyUSB0 build/load/talk.bin [--now] [--no-term]
+    python3 tools/load.py /dev/ttyUSB0 --hold [--now]      (make gdb)
 
 1. Asks you to press KEY[0] (reset) and waits for the bootloader's "boot: ready".
    (--now skips this: the bootloader is already waiting.)
-2. Sends the frame sw/boot.c expects: "RVLD", the length and the CRC-32 of the
+2. Sends the frame sw/boot/boot.c expects: "RVLD", the length and the CRC-32 of the
    image as little-endian words around the image itself.
 3. Waits for the answer line: "boot: ok" or what went wrong.
 4. Becomes a terminal (unless --no-term): what the program prints appears here,
    what you type goes to it (Enter sends CR, Backspace 0x7F, as picocom does).
    Ctrl+] quits. Staying on the same open port means nothing the program
    prints right after starting is lost.
+--hold, for GDB (make gdb): instead of 2-4, sends one '+' and exits. Any byte
+   ends the bootloader's wait after reset (so it does not rerun the last
+   program) and '+' is ignored by it (as GDB's acks are): it stays waiting
+   until GDB connects, however long GDB takes to start.
 
 Standard library only (termios): no pyserial needed.
 """
@@ -97,6 +102,16 @@ def terminal(fd):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = [a for a in sys.argv[1:] if a.startswith("--")]
+    if "--hold" in flags and len(args) == 1:
+        fd = open_port(args[0])
+        if "--now" not in flags:
+            print("Press KEY[0] on the board (reset)...", flush=True)
+            if not wait_for(fd, "boot: ready", 60):
+                sys.exit("no \"boot: ready\" from the board in 60 s: is the "
+                         "bootloader built in (make fpga ... PROG=boot) and programmed?")
+        os.write(fd, b"+")
+        termios.tcdrain(fd)
+        return
     if len(args) != 2:
         sys.exit(__doc__)
     dev, path = args

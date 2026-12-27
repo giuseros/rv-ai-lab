@@ -41,7 +41,7 @@
 `timescale 1ns/1ps
 
 module soc #(
-    parameter WORDS       = 4096,  // RAM size in 32-bit words (4096 = 16 KiB)
+    parameter WORDS       = 8192,  // RAM size in 32-bit words (8192 = 32 KiB)
     parameter HEXFILE     = "",    // program image loaded into RAM at time 0
     parameter RAM_LATENCY = 0,     // extra cycles per RAM access (0 = instant)
     parameter IO_LATENCY  = 0,     // extra cycles per console access
