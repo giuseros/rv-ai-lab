@@ -156,7 +156,7 @@ $(BUILD)/gdb:
 	@mkdir -p $@
 .PRECIOUS: $(BUILD)/gdb/%.elf
 
-# Debug a program on the board: make gdb PROG=<prog> [PORT=...] [NOW=1]
+# Debug a program on the board: make gdb PROG=<prog> [BOARD=...] [PORT=...] [NOW=1]
 # Waits for the bootloader (press KEY[0]; NOW=1: it is already waiting) and
 # makes it stay (no rerun of the last program), then starts GDB connected to
 # it, with the program loaded and stopped at its first instruction. Then e.g.
@@ -203,8 +203,11 @@ run: $(BUILD)/$(PROG).hex
 
 # Send a program to the bootloader on the board (sw/boot/boot.c, built into the FPGA
 # with `make fpga BOARD=de10-lite TOP=soc PROG=boot`), then talk to it.
-#   make load PROG=talk [PORT=/dev/ttyUSB0] [NOW=1: the bootloader is already waiting]
-PORT ?= /dev/ttyUSB0
+#   make load PROG=talk [BOARD=de10-nano] [PORT=...] [NOW=1: the bootloader is already waiting]
+# Each board's serial adapter, by its USB name (ttyUSB numbers depend on plug order).
+PORT_de10-lite := $(firstword $(wildcard /dev/serial/by-id/usb-Prolific*) /dev/ttyUSB0)
+PORT_de10-nano := $(firstword $(wildcard /dev/serial/by-id/usb-Silicon_Labs_CP2103*) /dev/CP2103-not-connected)
+PORT ?= $(PORT_$(BOARD))
 load: $(BUILD)/load/$(PROG).bin
 	@python3 tools/load.py $(PORT) $< $(if $(NOW),--now)
 .PHONY: load

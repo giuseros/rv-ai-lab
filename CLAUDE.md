@@ -75,7 +75,8 @@ make program  BOARD=<b> TOP=<t>   # load the .sof over JTAG (volatile: gone at p
                                   #   TOP=soc takes PROG=<prog> (default primes): the program
                                   #   is the RAM's initial contents, so a new one = a new build
 make load PROG=<prog>      # send sw/test/<prog>.c to the board's bootloader (bitstream built
-                           #   with PROG=boot), then a terminal (Ctrl+] quits); PORT=,
+                           #   with PROG=boot), then a terminal (Ctrl+] quits);
+                           #   BOARD= picks the serial adapter (default de10-lite), PORT= overrides,
                            #   NOW=1 if the bootloader is already waiting (else: KEY[0])
 make gdb  PROG=<prog>      # debug sw/test/<prog>.c on the board: builds it for GDB
                            #   (build/gdb/, -Og, SOC_GDB_IO), waits for the bootloader
@@ -248,7 +249,7 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
   - The existing `p_*.S` programs and retire log must keep passing on the SoC.
 - **Phase 3 — FPGA bring-up (in progress).** Target several boards, starting with the
   **Terasic DE10-Lite** (Altera MAX 10 10M50, Quartus Prime Lite, built-in USB-Blaster).
-  Later the **DE10-Nano** (Cyclone V SoC; its USB serial port belongs to the ARM side) and
+  Then the **DE10-Nano** (Cyclone V SoC: done, see below), later
   a **Waveshare DVK600 + Core3S500E** (Spartan-3E XC3S500E: Xilinx ISE 14.7 only, external
   JTAG programmer, RS-232 via an onboard SP3232; its block RAM has no byte write enables, so
   memory must be four 8-bit lanes). Plan:
@@ -350,6 +351,22 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
   - Simulate every board top before building it. The owner does what needs hands or sudo
     (installs, udev, wiring); Claude writes, simulates, builds, reports resources/timing,
     and programs over JTAG.
+  - **DE10-Nano: done, verified on the board** (2026-12-28; 5CSEBA6U23I7, only the FPGA
+    side, the ARM is unused). `blinky`, `uart_hello` and `soc`; with `PROG=boot`,
+    `make load` and `make gdb` work with `BOARD=de10-nano`. `primes`, `cpi` and
+    `trap_demo` print what the simulation prints (addresses and printing time aside).
+    1,744 ALMs, 65 M10Ks, 25 MHz from `cyclonev_pll.v` (`altera_pll`), Fmax 37.5 MHz slow
+    corner. Initial RAM contents need no special setting; Quartus builds each `ram_lane`
+    twice (one copy per read port). No 7-segment displays: SW[1:0] picks what the LEDs
+    show (00 status: LED[0] exited, LED[7] serial activity; 01/10/11 the exit code's
+    low/middle/high byte).
+    Serial: its USB UART connector is wired to the ARM's pins, so a SparkFun CP2103 sits on
+    GPIO 0 (JP1), outer column: pin 34 = TXO, 32 = RXI, 30 = GND, 28 = the adapter's GPIO0
+    (unused: never drive W11); the adapter's 3.3 V pin stays bare. The USB-Blaster is the
+    Mini-B beside HDMI. The board needs its own 5 V supply.
+  - Several boards at once: `make program` finds the USB-Blaster by name and `make load`/
+    `gdb` the serial adapter by USB id, both from `BOARD` (`CABLE_<b>`, `CHAIN_POS_<b>`,
+    `PORT_<b>` in the Makefile): Quartus's and `ttyUSB` numbers depend on plug order.
   - Board gotchas: a `.sof` is lost at power-off, so reprogram after every replug; if
     `jtagconfig` hangs after a replug, a stale `jtagd` holds the old USB handle (kill it).
     Reading the serial port: `stty ... raw clocal` (without `clocal` a read can wait for
