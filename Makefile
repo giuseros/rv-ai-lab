@@ -259,14 +259,22 @@ $(SOF): $(FPGA_SRC) $(FPGA_HEX)
 # What it costs and how fast it could run, from Quartus's reports.
 fpga: $(SOF)
 	@echo "--- $(BOARD) $(TOP)_top ---"
-	@grep -E "Total logic elements|Total registers|Total pins|Total memory bits" \
+	@grep -E "Total logic elements|Logic utilization|Total registers|Total pins|Total memory bits" \
 	    $(FPGA_DIR)/output_files/$(TOP)_top.fit.summary | sed 's/^ */  /'
 	@grep -A4 "Fmax Summary" $(FPGA_DIR)/output_files/$(TOP)_top.sta.rpt \
 	    | grep -E "MHz" | head -1 | awk -F';' '{print "  Fmax (slow corner):" $$2 "(clock " $$4 ")"}'
 	@grep -E "Warning \(332" $(FPGA_DIR)/quartus.log | head -5 || true
 
+# Which USB-Blaster, by name: Quartus's numbers change with what is plugged in.
+# CHAIN_POS: the FPGA's place on the board's JTAG chain, if it is not alone there
+# (on the DE10-Nano the ARM side comes first, so the FPGA is device 2).
+CABLE_de10-lite     := USB-Blaster
+CABLE_de10-nano     := DE-SoC
+CHAIN_POS_de10-nano := @2
+CABLE     ?= $(or $(CABLE_$(BOARD)),$(error no JTAG cable name for BOARD=$(BOARD): add CABLE_$(BOARD)))
+CHAIN_POS ?= $(CHAIN_POS_$(BOARD))
 program: $(SOF)
-	$(QUARTUS)/quartus_pgm -m jtag -c 1 -o "p;$(SOF)"
+	$(QUARTUS)/quartus_pgm -m jtag -c "$(CABLE)" -o "p;$(SOF)$(CHAIN_POS)"
 
 .PHONY: fpga-sim fpga program
 
