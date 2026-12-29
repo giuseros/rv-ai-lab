@@ -1,0 +1,11 @@
+# The official RISC-V architecture tests (riscv-arch-test, ACT4) for our core: `make arch`.
+# The framework reads this file; paths are relative to this folder. The executables are
+# names on PATH: the Makefile puts build/ext/'s GCC 15 and Sail first on it (make arch-setup).
+name: rv-ai-lab
+compiler_exe: riscv-none-elf-gcc
+objdump_exe: riscv-none-elf-objdump
+ref_model_exe: sail_riscv_sim
+udb_config: rv-ai-lab.yaml
+linker_script: link.ld
+dut_include_dir: . # rvmodel_macros.h and sail.json
+include_priv_tests: True

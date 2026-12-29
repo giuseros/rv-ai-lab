@@ -27,8 +27,11 @@
 //
 // The spec also requires some CSRs that, on this core, are constants: misa
 // (the ISA: RV32I), mstatush (mstatus 63:32: all 0), mie and mip (interrupt
-// enables and pending: 0 until there are interrupts), and the read-only IDs
-// mvendorid, marchid, mimpid, mhartid, mconfigptr (all 0).
+// enables and pending: 0 until there are interrupts), the read-only IDs
+// mvendorid, marchid, mimpid, mhartid, mconfigptr (all 0), and the performance
+// counters mhpmcounter3..31 (+h) with their event selectors mhpmevent3..31:
+// all 0, which the spec allows ("hpm" below: three address ranges). Not here:
+// mcountinhibit (optional), and the user copies hpmcounter3..31 (Zihpm).
 //
 // A bit that cannot change (MODE, mepc's low bits, MPP, a constant CSR)
 // ignores writes: the CSR takes wnew = the written bits where wmask is 1, and
@@ -92,6 +95,10 @@ module csr (
     reg [31:0] mscratch, mcause, mtval;
 
     reg        known;               // addr is a CSR that exists
+    // mhpmcounter3..31 (0xB03-B1F), mhpmcounter3h..31h (0xB83-B9F), mhpmevent3..31
+    // (0x323-33F): each range is 32 addresses (bits 11:5 alike) minus the first three
+    wire hpm = (addr[11:5] == 7'h58 || addr[11:5] == 7'h5C || addr[11:5] == 7'h19)
+               && addr[4:0] >= 5'd3;
     reg [31:0] wmask;               // the bits of it a write can change
 
     // read: every CSR this core has, by address; and which bits are writable
@@ -116,7 +123,7 @@ module csr (
             `CSR_MSTATUSH, `CSR_MIE, `CSR_MIP,
             `CSR_MVENDORID, `CSR_MARCHID, `CSR_MIMPID, `CSR_MHARTID, `CSR_MCONFIGPTR:
                            begin rdata = 32'd0; wmask = 32'd0; end
-            default:       begin rdata = 32'd0; wmask = 32'd0; known = 1'b0; end
+            default:       begin rdata = 32'd0; wmask = 32'd0; known = hpm; end
         endcase
     end
 

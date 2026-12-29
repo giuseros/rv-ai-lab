@@ -52,8 +52,13 @@ module csr_tb;
     reg [63:0] m_cyc, m_ins;
     // the trap CSRs, as they read (mstatus with MPP's 11 included)
     reg [31:0] m_mstatus, m_mtvec, m_mepc, m_mscratch, m_mcause, m_mtval;
+    // mhpmcounter3..31, mhpmcounter3h..31h, mhpmevent3..31: exist, read 0
+    function m_hpm(input [11:0] a);
+        m_hpm = (a >= 12'hB03 && a <= 12'hB1F) || (a >= 12'hB83 && a <= 12'hB9F) ||
+                (a >= 12'h323 && a <= 12'h33F);
+    endfunction
     function m_known(input [11:0] a);
-        m_known = (a == 12'hB00 || a == 12'hB80 || a == 12'hB02 || a == 12'hB82 ||
+        m_known = m_hpm(a) || (a == 12'hB00 || a == 12'hB80 || a == 12'hB02 || a == 12'hB82 ||
                    a == 12'hC00 || a == 12'hC80 || a == 12'hC02 || a == 12'hC82 ||
                    a == 12'h300 || a == 12'h301 || a == 12'h304 || a == 12'h305 ||
                    a == 12'h310 || a == 12'h340 || a == 12'h341 || a == 12'h342 ||
@@ -83,7 +88,7 @@ module csr_tb;
             12'h305, 12'h341: m_new = {v[31:2], 2'b00};
             12'h301:          m_new = 32'h4000_0100;
             12'h304, 12'h310, 12'h344: m_new = 32'd0;
-            default:          m_new = v;
+            default:          m_new = m_hpm(a) ? 32'd0 : v;
         endcase
     endfunction
     function [31:0] m_nv(input [1:0] o, input [11:0] a, input [31:0] s);
@@ -186,14 +191,17 @@ module csr_tb;
         // not implemented: time (0xC01, until there is a timer), neighbours of the
         // real ones (a decoder that ignores a bit accepts them), 0, the top;
         // medeleg/mideleg (0x302/303: only with S-mode), mcounteren (0x306: only
-        // with U-mode), mstatus/mepc neighbours, debug (0x7B0), S-mode CSRs
-        bad[0] = 12'hC01; bad[1] = 12'hB01; bad[2] = 12'hB03; bad[3] = 12'h302;
+        // with U-mode), mstatus/mepc neighbours, debug (0x7B0), S-mode CSRs; just
+        // outside the hpm ranges (0x322, 0xB20, 0xBA0), mcountinhibit (0x320), the
+        // user hpmcounters (0xC03, 0xC83: Zihpm)
+        bad[0] = 12'hC01; bad[1] = 12'hB01; bad[2] = 12'h322; bad[3] = 12'h302;
         bad[4] = 12'h000; bad[5] = 12'hFFF; bad[6] = 12'h380; bad[7] = 12'hC03;
         bad[8] = 12'h303; bad[9] = 12'h306; bad[10] = 12'h345; bad[11] = 12'h311;
         bad[12] = 12'h7B0; bad[13] = 12'hF10; bad[14] = 12'hF16; bad[15] = 12'h100;
-        bad[16] = 12'h105; bad[17] = 12'h141; bad[18] = 12'hB04; bad[19] = 12'h308;
+        bad[16] = 12'h105; bad[17] = 12'h141; bad[18] = 12'hB20; bad[19] = 12'h308;
         bad[20] = 12'h740; bad[21] = 12'h341 ^ 12'h400; bad[22] = 12'h305 ^ 12'h100; bad[23] = 12'hB41;
-        for (k = 24; k < 32; k = k + 1) bad[k] = bad[k - 24];
+        bad[24] = 12'hBA0; bad[25] = 12'h320; bad[26] = 12'hC83; bad[27] = 12'h321;
+        for (k = 28; k < 32; k = k + 1) bad[k] = bad[k - 28];
 
         @(negedge clk); @(negedge clk);
         rst = 1'b0;     // released on a falling edge: the cycle up to the next rising edge is cycle 0
@@ -260,7 +268,8 @@ module csr_tb;
         cyc(1, 12'hB01, `CSR_OP_WRITE, 32'hABCD, 0, 0);
         chk("csrrw to 0xB01 (no such CSR): illegal", got_ill);
         cyc(1, 12'hB81, `CSR_OP_WRITE, 32'hABCD, 0, 0);
-        cyc(1, 12'hB03, `CSR_OP_SET, 32'hABCD, 0, 0);
+        cyc(1, 12'h320, `CSR_OP_SET, 32'hABCD, 0, 0);
+        chk("csrrs to 0x320 (mcountinhibit: not implemented): illegal", got_ill);
         rd(`CSR_MINSTRET); chk("... illegal writes changed no counter: minstret 50", got == 50);
         rd(`CSR_MINSTRETH); chk("... nor minstreth", got == 32'h78);
         cyc(1, 12'hC01, `CSR_OP_SET, 0, 1, 0);
@@ -324,6 +333,29 @@ module csr_tb;
         cyc(1, 12'h302, `CSR_OP_SET, 0, 1, 0);
         chk("medeleg (no S-mode): illegal", got_ill);
 
+        $display("--- mhpmcounter3..31 (+h), mhpmevent3..31: exist, read 0, ignore writes ---");
+        rd(12'hB03);        chk("mhpmcounter3 (B03): legal, 0", got == 0 && !got_ill);
+        wr(12'hB03, 32'hFFFF_FFFF);
+        chk("... a write is legal", !got_ill);
+        rd(12'hB03);        chk("... and ignored: still 0", got == 0);
+        wr(12'hB1F, 32'h1234); rd(12'hB1F); chk("mhpmcounter31 (B1F): 0 after a write", got == 0 && !got_ill);
+        setb(12'hB83, 32'hFF); rd(12'hB83); chk("mhpmcounter3h (B83): 0 after csrrs", got == 0 && !got_ill);
+        wr(12'hB9F, 32'h5);  rd(12'hB9F); chk("mhpmcounter31h (B9F): 0", got == 0 && !got_ill);
+        wr(12'h323, 32'h1);  rd(12'h323); chk("mhpmevent3 (323): 0", got == 0 && !got_ill);
+        wr(12'h33F, 32'h1);  rd(12'h33F); chk("mhpmevent31 (33F): 0", got == 0 && !got_ill);
+        wr(`CSR_MINSTRET, 32'd70);
+        wr(12'hB02 + 12'h1, 32'd9);       // B03: one above minstret
+        wr(12'hB82 + 12'h1, 32'd9);       // B83: one above minstreth
+        rd(`CSR_MINSTRET);  chk("... writes to B03/B83 left minstret alone: 72", got == 72);
+        rd(`CSR_MINSTRETH); chk("... and minstreth: 0", got == 0);
+        rd(12'hB02);        chk("B02 is still minstret", got == 74);
+        rd(12'h322);        chk("322 (below mhpmevent3): illegal", got_ill);
+        rd(12'hB20);        chk("B20 (above mhpmcounter31): illegal", got_ill);
+        rd(12'hBA0);        chk("BA0 (above mhpmcounter31h): illegal", got_ill);
+        rd(12'hB81);        chk("B81 (no mtimeh): illegal", got_ill);
+        rd(12'hC03);        chk("C03 (hpmcounter3: Zihpm, not here): illegal", got_ill);
+        rd(12'h723);        chk("723 (mhpmevent3h: Sscofpmf, not here): illegal", got_ill);
+
         $display("--- a trap ---");
         wr(`CSR_MSTATUS, 32'h8);              // MIE = 1, MPIE = 0
         wr(`CSR_MSCRATCH, 32'h1111);
@@ -380,6 +412,12 @@ module csr_tb;
         k = checks;
         for (i = 0; i < 4000; i = i + 1) begin
             ra = ($random & 3) != 0 ? good[$random & 31] : bad[$random & 31];
+            if (($random & 7) == 0)                              // anywhere in an hpm range
+                case ($random & 3)
+                    0:       ra = 12'hB03 + {$random} % 29;
+                    1:       ra = 12'hB83 + {$random} % 29;
+                    default: ra = 12'h323 + {$random} % 29;
+                endcase
             case ($random & 7)
                 0:       v1 = 0;
                 1:       v1 = 32'hFFFF_FFFF;

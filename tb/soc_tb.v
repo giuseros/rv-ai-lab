@@ -104,7 +104,7 @@
 `define CHECK_TRAP(C, S, A, T) \
     chk(C.u_cpu.i_data, 32'h0000006F, {T, "trap reached its final loop"}); \
     chk(C.u_cpu.u_rf.regs[27], 32'd0,        {T, "trap x27 mismatches in the program"}); \
-    chk(C.u_cpu.u_rf.regs[28], 32'd14,       {T, "trap x28 traps taken"}); \
+    chk(C.u_cpu.u_rf.regs[28], 32'd16,       {T, "trap x28 traps taken"}); \
     chk(C.u_cpu.u_rf.regs[5],  32'h5A5A5A5A, {T, "trap x5  trapping loads/CSRs wrote no rd"}); \
     chk(C.u_cpu.u_rf.regs[10], 32'h5A5A5A5A, {T, "trap x10 misaligned jal wrote no link"}); \
     chk(C.u_cpu.u_rf.regs[11], 32'h0000600D, {T, "trap x11 jalr to target+1 got there"}); \

@@ -53,8 +53,12 @@ boards/<board>/  one folder per FPGA board: <top>_top.v + <top>_top_tb.v (blinky
                  .v, e.g. max10_pll.v: built and simulated with every top), pins.tcl,
                  timing.sdc, build.tcl, reference/README.md (where to get the vendor
                  manuals; PDFs gitignored)
+arch/            the official RISC-V architecture tests' config for our core (make arch):
+                 test_config.yaml, rv-ai-lab.yaml (what we implement), sail.json (the same
+                 for Sail), rvmodel_macros.h (print/halt on our SoC), link.ld
 build/           generated artifacts (gitignored); Quartus runs in build/<board>/<top>/
-                 (build/<board>/soc-<prog>/ for the SoC top: one per program)
+                 (build/<board>/soc-<prog>/ for the SoC top: one per program);
+                 build/ext/ = make arch-setup's downloads (make clean keeps it)
 ```
 ```sh
 make sim  MOD=<mod>        # compile rtl/<mod>.v + tb/tb_lib.v + tb/<mod>_tb.v, run, check
@@ -84,6 +88,9 @@ make gdb  PROG=<prog>      # debug sw/test/<prog>.c on the board: builds it for 
                            #   and the program loaded
 make sim  MOD=boot         # the bootloader receiving c_basics and primes in sim (~3 min)
 make sim  MOD=gdb          # the bootloader's GDB stub, the testbench playing GDB (~2.5 min)
+make arch-setup            # once: riscv-arch-test (pinned), Sail 0.17.1, GCC 15 -> build/ext/
+make arch                  # the official tests (riscv-arch-test, ACT4) on our core: ~6 s
+                           #   ARCH_SUITES=I,Zicsr,Sm,Exceptions (default) or fewer
 make clean
 ```
 `MOD=soc` compiles all of `rtl/*.v`. The `.S -> .hex` rule is `as -march=rv32i_zicsr
@@ -204,8 +211,10 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
   each level's own. The default `trap_handler` (weak) is `trap_report`: cause, pc,
   mtval, all 32 registers, then exit `0xBAD000 + mcause` (`BAD004` on the displays).
   Limit: a misaligned `sp` traps again on the first save, forever.
-  `control.v` decodes `ecall`/`ebreak`/`mret` from instr[31:20] with rs1 = rd = 0;
-  `wfi` (until interrupts), `sret`/`uret`, `sfence.vma` are illegal.
+  `control.v` decodes `ecall`/`ebreak`/`mret`/`wfi` from instr[31:20] with rs1 = rd = 0;
+  `sret`/`uret`, `sfence.vma` are illegal. `wfi` and `fence` (MISC-MEM, funct3 000; rd,
+  rs1, fm/pred/succ ignored, as the spec says) are no-ops: every control output on its
+  default. `fence.i` (Zifencei) and the other MISC-MEM funct3s are illegal.
 - **CSRs** (`csr.v`, `csr_defs.vh`): a second register file, 12-bit addresses, 32-bit
   CSRs. `mcycle`/`minstret` (+`h`, writable, `0xB00/B02/B80/B82`) and their read-only
   copies `cycle`/`instret` (+`h`, `0xC00/C02/C80/C82`), two 64-bit counters. Read-only =
@@ -215,7 +224,10 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
   Trap CSRs: `mstatus` (only MIE bit 3, MPIE bit 7; MPP reads `11`: `0x1800` after
   reset), `mtvec` (MODE bits 1:0 read 0), `mepc` (1:0 read 0), `mcause`, `mtval`,
   `mscratch`; all reset to 0. Constants the spec requires: `misa` = `0x40000100` (RV32I,
-  writes ignored), `mie`/`mip`/`mstatush` = 0, IDs `0xF11`-`F15` = 0 (read-only).
+  writes ignored), `mie`/`mip`/`mstatush` = 0, IDs `0xF11`-`F15` = 0 (read-only),
+  `mhpmcounter3..31` (+`h`, `0xB03`-`B1F`, `0xB83`-`B9F`) and `mhpmevent3..31`
+  (`0x323`-`33F`) = 0 (writes ignored; csr.v's `hpm`). Not: `mcountinhibit`, the
+  user `hpmcounter`s (Zihpm).
   Fixed bits are WARL: a write's value is `wnew` = written bits where `wmask`, read bits
   elsewhere. `time` is illegal until there is a timer; `medeleg`/`mideleg` (no S-mode).
 
@@ -485,6 +497,19 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
      equivalent under GCC 13 -Og, kept). `sw/test/gdb_demo.c`: a bill with a rounding bug to
      find. Limits: Ctrl-C only during a File-I/O call (else it needs interrupts);
      GDB's stdin is both commands and the program's input (pipe a script with -x).
+  **Architecture tests: done in sim** (2026-12-28): `make arch` runs the official
+     riscv-arch-test (ACT4, pinned commit) on the core. Its framework builds each test
+     for Sail (the formal model, configured by `arch/sail.json`), which records the
+     right answers, then rebuilds it with them compiled in as a self-checking ELF;
+     we run those in `run_tb` (`WORDS` now a parameter: 256 KiB, the largest test is
+     141 KB) and pass = `TEST PASSED` + exit 0. It needs GCC 15 (ours is 13: its own
+     copy in build/ext/, our images unchanged). 76 tests (I 39, Zicsr 6, Sm 27,
+     Exceptions 4; ~9,100 cases in I/Zicsr alone), all pass. They found three gaps,
+     now fixed: `fence` was illegal (I-fence-00), `mhpmcounter`/`mhpmevent` didn't
+     exist (the framework's boot code writes them: every test failed), `wfi` was
+     illegal. `control_tb` 1,740 checks, 8/8 mutants; `csr_tb` 4,255, 11/11; `p_trap`
+     + fence/fence.tso/odd fence/wfi retire, fence.i and MISC-MEM 010 trap (16 traps),
+     3/3 mutants in `soc_tb`. Not yet: Zicntr (needs `time`, i.e. a timer), Zifencei.
   3. **Pipeline** (hazards, forwarding, branch prediction).
   4. **Caches** in front of a slower memory.
   Later: the M extension, a matmul accelerator, more boards.

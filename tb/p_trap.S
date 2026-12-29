@@ -205,6 +205,32 @@ t_beq6:
     .word 0x00001363            # bne x0, x0, .+6
     EXPECT  x28, 14
 
+    # --- fence and wfi: no-ops. They retire (instret counts them), take no
+    #     trap and write no register: the odd fence names rd = x5. ---
+    rdinstret x3
+    fence
+    .word 0x8330000F            # fence.tso
+    .word 0xFFF5828F            # fence, fm = 1111 (reserved: a normal fence), rs1 = x11, rd = x5
+    wfi
+    rdinstret x4
+    sub   x4, x4, x3
+    EXPECT  x4, 5               # the first rdinstret and the four
+    EXPECT  x28, 14
+    EXPECT  x5, 0x5A5A5A5A
+    # ... but fence.i (Zifencei: not here) and the other MISC-MEM funct3s trap
+    POISON
+t_fencei:
+    .word 0x0000100F            # fence.i
+    TRAPPED 2, t_fencei, 15
+    lw    x1, 0(x1)
+    EXPECTR x31, x1
+    POISON
+t_cbo:
+    .word 0x0000200F            # MISC-MEM funct3 010 (cbo.*: Zicbom, not here)
+    TRAPPED 2, t_cbo, 16
+    lw    x1, 0(x1)
+    EXPECTR x31, x1
+
 loop:
     jal   x0, loop
 

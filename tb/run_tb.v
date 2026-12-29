@@ -26,7 +26,7 @@ module run_tb;
     // that reads memory it never wrote (an uncleared .bss, say) shows it.
     parameter [31:0] FILL = 32'hDEAD_BEEF;
 
-    localparam WORDS      = 8192;      // the full 32 KiB RAM
+    parameter  WORDS      = 8192;      // RAM size: the board's 32 KiB (make arch: 256 KiB)
     localparam MAX_CYCLES = 1000000;
 
     reg clk, rst;

@@ -16,12 +16,14 @@
 `define OP_AUIPC  7'b0010111
 `define OP_JAL    7'b1101111
 `define OP_JALR   7'b1100111
-`define OP_SYSTEM 7'b1110011   // csrrw csrrs csrrc csrrwi csrrsi csrrci; ecall ebreak mret
+`define OP_SYSTEM 7'b1110011   // csrrw csrrs csrrc csrrwi csrrsi csrrci; ecall ebreak mret wfi
+`define OP_MISC_MEM 7'b0001111 // fence (funct3 000); fence.i (001) is Zifencei: not ours
 
 // ---- SYSTEM with funct3 000: instr[31:20] says which (rs1 and rd must be 0) ----
 `define F12_ECALL  12'h000     // environment call: trap, mcause 11 (from M-mode)
 `define F12_EBREAK 12'h001     // breakpoint: trap, mcause 3
 `define F12_MRET   12'h302     // return from a machine-mode trap: PC <- mepc
+`define F12_WFI    12'h105     // wait for interrupt: a no-op here (allowed by the spec)
 
 // ---- instruction formats (the `fmt` output of the decoder) ----
 // These say how to build the immediate; they are not part of the ISA encoding.

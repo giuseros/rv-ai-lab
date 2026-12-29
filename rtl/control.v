@@ -232,8 +232,10 @@ module control (
         // ({funct7, rs2}) names the instruction, and the rs1 and rd fields
         // must be 0, or the encoding is reserved (illegal). Each one writes no
         // register; what it does to the PC and the CSRs is cpu.v's business.
-        // The rest of the group is illegal here: sret/uret (no S or U mode),
-        // wfi (until there are interrupts to wait for), sfence.vma (no MMU).
+        // wfi waits for an interrupt; the spec allows a core to make it a
+        // no-op (an interrupt then wakes it at once), and it is one here: every
+        // output on its default. The rest of the group is illegal here:
+        // sret/uret (no S or U mode), sfence.vma (no MMU).
         `OP_SYSTEM: begin
             case (funct3)
                 3'b001, 3'b010, 3'b011, 3'b101, 3'b110, 3'b111: begin
@@ -248,11 +250,22 @@ module control (
                         `F12_ECALL:  ecall  = 1'b1;
                         `F12_EBREAK: ebreak = 1'b1;
                         `F12_MRET:   mret   = 1'b1;
+                        `F12_WFI:    ;                   // a no-op: the defaults
                         default:     illegal = 1'b1;
                     endcase
                 end
                 default: illegal = 1'b1;
             endcase
+        end
+        // fence orders this hart's memory accesses as other harts and devices
+        // see them. Ours already happen one at a time, in program order, with
+        // nothing buffered: it is a no-op (every output on its default). The
+        // spec says to ignore its rd and rs1 fields and to treat reserved
+        // fm/pred/succ values (instr[31:20]) as a normal fence, so only funct3
+        // is decoded. fence.i (001) is Zifencei, which we don't implement.
+        `OP_MISC_MEM: begin
+            if (funct3 != 3'b000)
+                illegal = 1'b1;
         end
         default: begin
             illegal = 1'b1;

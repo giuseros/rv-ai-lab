@@ -200,6 +200,9 @@ module control_tb;
     // CSR instructions: rd <- the CSR (RES_CSR); the ALU stays on its defaults
     localparam [22:0] E_CSR   = {1'b1, `A_RS1,  `B_RS2, `ALU_ADD, `RES_CSR, 1'b0, 1'b0, `SZ_W, 1'b0, 8'b00010000};
 
+    // fence, wfi: no-ops, every output on its default (and not illegal)
+    localparam [22:0] E_NOP   = {1'b0, `A_RS1,  `B_RS2, `ALU_ADD, `RES_ALU, 1'b0, 1'b0, `SZ_W, 1'b0, 8'b00000000};
+
     // ecall / ebreak / mret: no register write, ALU on its defaults; the
     // trap or the return is cpu.v's work.
     function [22:0] SYS(input e, input b, input m);
@@ -301,10 +304,23 @@ module control_tb;
             chk_sys("sret f12=102  ", 7'b0001000, 5'd2,  5'd0,  5'd0,  BAD(1'b0)); // no S-mode
             chk_sys("f12=800       ", 7'b1000000, 5'd0,  5'd0,  5'd0,  BAD(1'b0)); // ecall by rs2 alone
             chk_sys("f12=801       ", 7'b1000000, 5'd1,  5'd0,  5'd0,  BAD(1'b0)); // ebreak by rs2 alone
-            chk_sys("wfi f12=105   ", 7'b0001000, 5'd5,  5'd0,  5'd0,  BAD(1'b0)); // until interrupts
+            chk_sys("wfi           ", 7'b0001000, 5'd5,  5'd0,  5'd0,  E_NOP);
+            chk_sys("wfi rd=1      ", 7'b0001000, 5'd5,  5'd0,  5'd1,  BAD(1'b0));
+            chk_sys("wfi rs1=31    ", 7'b0001000, 5'd5,  5'd31, 5'd0,  BAD(1'b0));
+            chk_sys("f12=104       ", 7'b0001000, 5'd4,  5'd0,  5'd0,  BAD(1'b0)); // wfi by rs2[2] alone
             chk_sys("dret f12=7b2  ", 7'b0111101, 5'd18, 5'd0,  5'd0,  BAD(1'b0)); // no debug mode
             chk_sys("sfence.vma    ", 7'b0001001, 5'd5,  5'd0,  5'd0,  BAD(1'b0)); // no MMU
     
+            $display("--- fence (MISC-MEM) ---------------------------------------");
+            // funct7 = instr[31:25] = fm and pred[3:1]; chk also tries rd, rs1
+            // (and instr[24:20]) at 0 and at 31: all of them must be ignored
+            chk("fence         ", `OP_MISC_MEM, 3'b000, F0,         E_NOP);
+            chk("fence.tso     ", `OP_MISC_MEM, 3'b000, 7'b1000001, E_NOP); // fm = 1000
+            chk("fence fm=1111 ", `OP_MISC_MEM, 3'b000, 7'b1111111, E_NOP); // reserved: a fence
+            chk("fence.i       ", `OP_MISC_MEM, 3'b001, F0,         BAD(1'b0)); // no Zifencei
+            chk("misc f3=010   ", `OP_MISC_MEM, 3'b010, F0,         BAD(1'b0)); // cbo.* (Zicbom)
+            chk("misc f3=111   ", `OP_MISC_MEM, 3'b111, F0,         BAD(1'b0));
+
             $display("--- illegal opcodes ----------------------------------------");
             chk("opcode 0000000", 7'b0000000, 3'b000, F0, BAD(1'b0));
             chk("opcode 1111111", 7'b1111111, 3'b111, F1, BAD(1'b0));

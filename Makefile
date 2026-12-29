@@ -215,6 +215,77 @@ load: $(BUILD)/load/$(PROG).bin
 $(BUILD)/$(MOD).vvp: $(SRCS) | $(BUILD)
 	iverilog $(IVFLAGS) -s $(MOD)_tb -o $@ $(SRCS)
 
+# ---- Architecture tests (riscv-arch-test, ACT4) ---------------------------------
+# The official RISC-V tests, configured for our core in arch/. Their framework builds
+# each test twice: once to run on Sail (the reference model), which records the right
+# answers, then again with those answers compiled in, as a self-checking ELF. We run
+# those ELFs on our core in run_tb; each prints TEST PASSED or FAILED and exits 0 or 1.
+#   make arch-setup              # once: download the framework, Sail and GCC 15 into build/ext/
+#   make arch                    # build the tests, run every one, list the failures
+#   make arch ARCH_SUITES=I      # only some suites (default I,Zicsr,Sm,Exceptions)
+# The framework requires GCC 15 (ours is 13), so it uses its own; our builds are unchanged.
+EXT         := $(BUILD)/ext
+ACT         := $(EXT)/riscv-arch-test
+ACT_COMMIT  := ff048d2af0f435591255c37d2cd07a2f4b2b7c26
+SAIL_URL    := https://github.com/riscv/sail-riscv/releases/download/0.17.1/sail-riscv-Linux-x86_64.tar.gz
+GCC15_URL   := https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v15.2.0-1/xpack-riscv-none-elf-gcc-15.2.0-1-linux-x64.tar.gz
+ARCH_DIR    := $(BUILD)/arch
+ARCH_SUITES ?= I,Zicsr,Sm,Exceptions
+ARCH_WORDS  := 65536       # 256 KiB of RAM in sim: arch/link.ld's RAM_LENGTH
+ARCH_ENV    := VIRTUAL_ENV=$(CURDIR)/$(EXT)/act-venv \
+               PATH="$(CURDIR)/$(EXT)/act-venv/bin:$(CURDIR)/$(EXT)/gcc15/bin:$(CURDIR)/$(EXT)/sail/bin:$$PATH"
+comma       := ,
+ARCH_ELFS    = $(sort $(foreach s,$(subst $(comma), ,$(ARCH_SUITES)),\
+                   $(wildcard $(ARCH_DIR)/rv-ai-lab/elfs/*/$(s)/*.elf)))
+ARCH_LOGS    = $(patsubst $(ARCH_DIR)/rv-ai-lab/elfs/%.elf,$(ARCH_DIR)/run/%.log,$(ARCH_ELFS))
+
+arch-setup:
+	@mkdir -p $(EXT)
+	@test -d $(ACT) || { git init -q $(ACT) && \
+	    git -C $(ACT) fetch -q --depth 1 https://github.com/riscv-non-isa/riscv-arch-test.git $(ACT_COMMIT) && \
+	    git -C $(ACT) checkout -q FETCH_HEAD; }
+	@test -x $(EXT)/sail/bin/sail_riscv_sim || { mkdir -p $(EXT)/sail && \
+	    curl -sSfL $(SAIL_URL) | tar xz -C $(EXT)/sail --strip-components=1; }
+	@test -x $(EXT)/gcc15/bin/riscv-none-elf-gcc || { mkdir -p $(EXT)/gcc15 && \
+	    curl -sSfL -o $(EXT)/gcc15.tar.gz $(GCC15_URL) && \
+	    echo "$$(curl -sSfL $(GCC15_URL).sha | cut -d' ' -f1)  $(EXT)/gcc15.tar.gz" | sha256sum -c --quiet && \
+	    tar xzf $(EXT)/gcc15.tar.gz -C $(EXT)/gcc15 --strip-components=1 && rm $(EXT)/gcc15.tar.gz; }
+	@test -x $(EXT)/act-venv/bin/act || { python3 -m venv $(EXT)/act-venv && \
+	    $(EXT)/act-venv/bin/pip install -q -e $(ACT)/framework -e $(ACT)/generators/testgen \
+	        -e $(ACT)/generators/coverage; }
+	@echo "arch-setup: $$($(EXT)/sail/bin/sail_riscv_sim --version | sed 's/^/Sail /'), \
+	    $$($(EXT)/gcc15/bin/riscv-none-elf-gcc -dumpversion | sed 's/^/GCC /'), framework $(ACT_COMMIT)"
+
+# The framework's make, then ours again: ARCH_ELFS is a wildcard, so it must be expanded
+# after the ELFs exist. -j: each test is its own simulation.
+arch:
+	@test -x $(EXT)/act-venv/bin/act || { echo "arch: run make arch-setup first"; exit 1; }
+	@$(ARCH_ENV) $(MAKE) --no-print-directory -C $(ACT) CONFIG_FILES=$(CURDIR)/arch/test_config.yaml \
+	    WORKDIR=$(CURDIR)/$(ARCH_DIR) EXTENSIONS=$(ARCH_SUITES)
+	@$(MAKE) --no-print-directory -j $(shell nproc) arch-run
+
+# One test: ELF -> hex -> run_tb with 256 KiB of RAM. The log is rebuilt when the ELF or
+# the RTL changes.
+$(ARCH_DIR)/run/%.log: $(ARCH_DIR)/rv-ai-lab/elfs/%.elf $(RUN_SRCS)
+	@mkdir -p $(@D)
+	@$(RISCV)-objcopy -O binary $< $(@:.log=.bin)
+	@od -An -tx4 -v -w4 $(@:.log=.bin) | awk '{print $$1}' > $(@:.log=.hex)
+	@iverilog $(IVFLAGS) -o $(@:.log=.vvp) -Prun_tb.HEXFILE='"$(@:.log=.hex)"' \
+	    -Prun_tb.WORDS=$(strip $(ARCH_WORDS)) $(RUN_SRCS)
+	@vvp -n $(@:.log=.vvp) 2>&1 | grep -vE "Not enough words in the file|finish called at" > $@.tmp
+	@mv $@.tmp $@
+
+# Passed = the test printed TEST PASSED and exited with 0. A failure shows its report.
+arch-run: $(ARCH_LOGS)
+	@pass=0; fail=0; \
+	for l in $(ARCH_LOGS); do \
+	    if grep -q "TEST PASSED" $$l && grep -q -- "--- exit code 0:" $$l; then pass=$$((pass + 1)); \
+	    else fail=$$((fail + 1)); echo "FAIL $$(basename $$l .log)"; \
+	        grep -vE "^\s*$$|SUMMARY|DEBUG INFORMATION" $$l | head -12 | sed 's/^/    /'; fi; \
+	done; \
+	echo "arch: $$pass passed, $$fail failed ($(ARCH_SUITES))"; test $$fail -eq 0
+.PHONY: arch-setup arch arch-run
+
 # ---- FPGA (Phase 3) --------------------------------------------------------
 # Each board is a folder boards/<BOARD>/ holding its tops (<TOP>_top.v), their
 # testbenches (<TOP>_top_tb.v), pins.tcl, timing.sdc and build.tcl. Quartus runs
@@ -286,5 +357,5 @@ $(BUILD):
 
 clean:
 	@rm -rf $(BUILD)/*.vvp $(BUILD)/*.vcd $(BUILD)/*.o $(BUILD)/*.elf $(BUILD)/*.bin $(BUILD)/*.hex $(BUILD)/*.hex.b?
-	@rm -rf $(BUILD)/*/
-	@echo "cleaned"
+	@find $(BUILD) -mindepth 1 -maxdepth 1 -type d ! -name ext -exec rm -rf {} +
+	@echo "cleaned (kept $(EXT)/: make arch-setup's downloads)"
