@@ -53,7 +53,7 @@ boards/<board>/  one folder per FPGA board: <top>_top.v + <top>_top_tb.v (blinky
                  .v, e.g. max10_pll.v: built and simulated with every top), pins.tcl,
                  timing.sdc, build.tcl, reference/README.md (where to get the vendor
                  manuals; PDFs gitignored)
-arch/            the official RISC-V architecture tests' config for our core (make arch):
+arch-test/       the official RISC-V architecture tests' config for our core (make arch):
                  test_config.yaml, rv-ai-lab.yaml (what we implement), sail.json (the same
                  for Sail), rvmodel_macros.h (print/halt on our SoC), link.ld
 build/           generated artifacts (gitignored); Quartus runs in build/<board>/<top>/
@@ -499,7 +499,7 @@ across a wrap), `rdcycle64()`/`rdinstret64()` (high/low/high, retried), `csr_rea
      GDB's stdin is both commands and the program's input (pipe a script with -x).
   **Architecture tests: done in sim** (2026-12-28): `make arch` runs the official
      riscv-arch-test (ACT4, pinned commit) on the core. Its framework builds each test
-     for Sail (the formal model, configured by `arch/sail.json`), which records the
+     for Sail (the formal model, configured by `arch-test/sail.json`), which records the
      right answers, then rebuilds it with them compiled in as a self-checking ELF;
      we run those in `run_tb` (`WORDS` now a parameter: 256 KiB, the largest test is
      141 KB) and pass = `TEST PASSED` + exit 0. It needs GCC 15 (ours is 13: its own

@@ -216,7 +216,7 @@ $(BUILD)/$(MOD).vvp: $(SRCS) | $(BUILD)
 	iverilog $(IVFLAGS) -s $(MOD)_tb -o $@ $(SRCS)
 
 # ---- Architecture tests (riscv-arch-test, ACT4) ---------------------------------
-# The official RISC-V tests, configured for our core in arch/. Their framework builds
+# The official RISC-V tests, configured for our core in arch-test/. Their framework builds
 # each test twice: once to run on Sail (the reference model), which records the right
 # answers, then again with those answers compiled in, as a self-checking ELF. We run
 # those ELFs on our core in run_tb; each prints TEST PASSED or FAILED and exits 0 or 1.
@@ -231,7 +231,7 @@ SAIL_URL    := https://github.com/riscv/sail-riscv/releases/download/0.17.1/sail
 GCC15_URL   := https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v15.2.0-1/xpack-riscv-none-elf-gcc-15.2.0-1-linux-x64.tar.gz
 ARCH_DIR    := $(BUILD)/arch
 ARCH_SUITES ?= I,Zicsr,Sm,Exceptions
-ARCH_WORDS  := 65536       # 256 KiB of RAM in sim: arch/link.ld's RAM_LENGTH
+ARCH_WORDS  := 65536       # 256 KiB of RAM in sim: arch-test/link.ld's RAM_LENGTH
 ARCH_ENV    := VIRTUAL_ENV=$(CURDIR)/$(EXT)/act-venv \
                PATH="$(CURDIR)/$(EXT)/act-venv/bin:$(CURDIR)/$(EXT)/gcc15/bin:$(CURDIR)/$(EXT)/sail/bin:$$PATH"
 comma       := ,
@@ -260,7 +260,7 @@ arch-setup:
 # after the ELFs exist. -j: each test is its own simulation.
 arch:
 	@test -x $(EXT)/act-venv/bin/act || { echo "arch: run make arch-setup first"; exit 1; }
-	@$(ARCH_ENV) $(MAKE) --no-print-directory -C $(ACT) CONFIG_FILES=$(CURDIR)/arch/test_config.yaml \
+	@$(ARCH_ENV) $(MAKE) --no-print-directory -C $(ACT) CONFIG_FILES=$(CURDIR)/arch-test/test_config.yaml \
 	    WORKDIR=$(CURDIR)/$(ARCH_DIR) EXTENSIONS=$(ARCH_SUITES)
 	@$(MAKE) --no-print-directory -j $(shell nproc) arch-run
 
